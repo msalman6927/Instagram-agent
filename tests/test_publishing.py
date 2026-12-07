@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
@@ -11,6 +12,7 @@ from app.database.models import (
     MetaAccount,
     PublishingAttempt,
     ScheduledPost,
+    TemporaryImage,
 )
 from app.scheduler.worker import process_due_posts
 from app.services.draft_service import approve_draft, update_draft_content
@@ -26,6 +28,7 @@ from app.services.instagram_publisher import (
     PublishingValidationError,
 )
 from app.services.meta_auth import MetaConfigurationError
+from app.services.storage import hash_image_token
 
 
 class StubMetaAuth:
@@ -169,6 +172,37 @@ def test_publish_now_publishes_approved_draft(db_session: Session) -> None:
     assert duplicate.publishing_status == "published"
     assert publisher.create_calls == 1
     assert len(db_session.scalars(select(PublishingAttempt)).all()) == 1
+
+
+def test_publish_now_marks_current_image_for_cleanup(
+    db_session: Session,
+) -> None:
+    make_account(db_session)
+    draft = make_approved_draft(db_session)
+    image = TemporaryImage(
+        id=uuid4(),
+        draft_id=draft.id,
+        path=draft.image_path,
+        token_hash=hash_image_token("publish-test-token"),
+        image_data=b"image-bytes",
+        mime_type="image/png",
+        size_bytes=11,
+        status="active",
+    )
+    db_session.add(image)
+    db_session.commit()
+    before = datetime.now(timezone.utc)
+
+    outcome = make_service(db_session, StubPublisher()).publish_now(draft.id)
+
+    assert outcome.publishing_status == "published"
+    db_session.refresh(image)
+    assert image.cleanup_reason == "published"
+    assert image.cleanup_eligible_at is not None
+    eligible_at = image.cleanup_eligible_at
+    if eligible_at.tzinfo is None:
+        eligible_at = eligible_at.replace(tzinfo=timezone.utc)
+    assert eligible_at > before
 
 
 def test_publish_now_requires_approval(db_session: Session) -> None:

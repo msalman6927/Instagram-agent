@@ -6,49 +6,61 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-import httpx
-from google import genai
-from google.genai import errors, types
+import openai
+from openai import OpenAI
 
 from app.core.config import settings
-from app.services.gemini import is_gemini_configured
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/webp"}
+OPENAI_IMAGE_ENDPOINT = "https://api.openai.com/v1/images/generations"
+INSTAGRAM_IMAGE_SIZE = "1024x1536"
+OPENAI_IMAGE_OUTPUT_FORMAT = "png"
+OPENAI_IMAGE_MIME_TYPE = "image/png"
+PLACEHOLDER_API_KEYS = {
+    "",
+    "changeme",
+    "your-api-key",
+    "your_api_key",
+    "replace-me",
+    "placeholder",
+    "your_openai_api_key_here",
+}
 
 
 class ImageGenerationError(RuntimeError):
-    http_status = 502
     public_message = "Image generation failed."
 
 
 class ImageNotConfiguredError(ImageGenerationError):
-    http_status = 503
-    public_message = "Gemini image generation is not configured."
+    public_message = "OpenAI image generation is not configured."
 
 
 class ImageRateLimitError(ImageGenerationError):
-    http_status = 429
-    public_message = "Gemini image rate limit exceeded. Please try again later."
+    public_message = "OpenAI image rate limit exceeded. Please try again later."
 
 
 class ImageTimeoutError(ImageGenerationError):
-    http_status = 504
-    public_message = "Gemini image generation timed out."
+    public_message = "OpenAI image generation timed out."
 
 
 class ImageResponseError(ImageGenerationError):
-    http_status = 502
-    public_message = "Gemini returned an invalid image response."
+    public_message = "OpenAI returned an invalid image response."
 
 
 class ImageAPIError(ImageGenerationError):
-    http_status = 502
-    public_message = "Gemini image request failed."
+    public_message = "OpenAI image request failed."
 
 
-@dataclass(frozen=True)
+class ImageAuthenticationError(ImageGenerationError):
+    public_message = "OpenAI image authentication or permission failed."
+
+
+class ImageBudgetError(ImageGenerationError):
+    public_message = "OpenAI API quota or billing is insufficient."
+
+
+@dataclass
 class GeneratedImage:
     image_bytes: bytes
     mime_type: str
@@ -56,145 +68,227 @@ class GeneratedImage:
     prompt: str
 
 
-class GeminiImageService:
+def is_openai_configured(api_key: str | None) -> bool:
+    return bool(api_key and api_key.strip().lower() not in PLACEHOLDER_API_KEYS)
+
+
+is_gemini_configured = is_openai_configured
+
+
+def _error_code(exc: BaseException) -> str | None:
+    code = getattr(exc, "code", None)
+    if isinstance(code, str) and code:
+        return code
+
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        body_code = body.get("code")
+        if isinstance(body_code, str) and body_code:
+            return body_code
+        error = body.get("error")
+        if isinstance(error, dict):
+            nested_code = error.get("code")
+            if isinstance(nested_code, str) and nested_code:
+                return nested_code
+    return None
+
+
+def _is_insufficient_quota(exc: BaseException) -> bool:
+    code = _error_code(exc)
+    if code in {"insufficient_quota", "billing_hard_limit_reached"}:
+        return True
+    message = str(getattr(exc, "message", "") or exc).lower()
+    return (
+        "insufficient quota" in message
+        or "exceeded your current quota" in message
+        or "billing hard limit" in message
+    )
+
+
+def _is_valid_png(image_bytes: bytes) -> bool:
+    return len(image_bytes) >= 16 and image_bytes.startswith(
+        b"\x89PNG\r\n\x1a\n"
+    )
+
+
+def _decode_image(response: Any) -> bytes:
+    data = getattr(response, "data", None)
+    if not isinstance(data, list) or not data:
+        raise ImageResponseError("OpenAI image response contains no image data.")
+
+    encoded = getattr(data[0], "b64_json", None)
+    if not isinstance(encoded, str) or not encoded.strip():
+        raise ImageResponseError("OpenAI image response contains no base64 data.")
+
+    try:
+        image_bytes = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ImageResponseError(
+            "OpenAI image response contains invalid base64 data."
+        ) from exc
+
+    if not _is_valid_png(image_bytes):
+        raise ImageResponseError("OpenAI returned invalid PNG image data.")
+    return image_bytes
+
+
+class OpenAIImageService:
     def __init__(
         self,
         api_key: str | None = None,
         model: str | None = None,
+        quality: str | None = None,
         timeout_seconds: float | None = None,
         client: Any | None = None,
     ) -> None:
-        self._api_key = settings.gemini_api_key if api_key is None else api_key
-        self.model = model or settings.gemini_image_model
-        self.timeout_seconds = (
+        resolved_api_key = settings.openai_api_key if api_key is None else api_key
+        if not is_openai_configured(resolved_api_key):
+            raise ImageNotConfiguredError("OPENAI_API_KEY is not configured.")
+
+        resolved_model = model or settings.openai_image_model
+        if not resolved_model or not resolved_model.strip():
+            raise ImageNotConfiguredError("OPENAI_IMAGE_MODEL is not configured.")
+
+        resolved_quality = quality or settings.openai_image_quality
+        if not resolved_quality or not resolved_quality.strip():
+            raise ImageNotConfiguredError("OPENAI_IMAGE_QUALITY is not configured.")
+
+        resolved_timeout = (
             settings.gemini_image_timeout_seconds
             if timeout_seconds is None
             else timeout_seconds
         )
+        if resolved_timeout <= 0:
+            raise ValueError("timeout_seconds must be greater than zero")
+
+        self.api_key = resolved_api_key
+        self.model = resolved_model.strip()
+        self.quality = resolved_quality.strip()
+        self.timeout_seconds = float(resolved_timeout)
         self._client = client
         self._owns_client = client is None
 
-        if client is None and not is_gemini_configured(self._api_key):
-            raise ImageNotConfiguredError("GEMINI_API_KEY is not configured.")
-
     def _get_client(self) -> Any:
         if self._client is None:
-            self._client = genai.Client(
-                api_key=self._api_key,
-                http_options=types.HttpOptions(
-                    timeout=int(self.timeout_seconds * 1000),
-                    retry_options=types.HttpRetryOptions(
-                        attempts=2,
-                        initial_delay=1.0,
-                        max_delay=8.0,
-                        http_status_codes=[408, 429, 500, 502, 503, 504],
-                    ),
-                ),
+            self._client = OpenAI(
+                api_key=self.api_key,
+                timeout=self.timeout_seconds,
+                max_retries=0,
             )
         return self._client
 
     def generate_image(self, prompt: str) -> GeneratedImage:
-        prompt = prompt.strip()
-        if not prompt:
-            raise ValueError("prompt must not be blank")
+        cleaned_prompt = prompt.strip() if isinstance(prompt, str) else ""
+        if not cleaned_prompt:
+            raise ValueError("image prompt must not be blank")
 
-        client = self._get_client()
         try:
-            try:
-                response = client.models.generate_content(
-                    model=self.model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_modalities=["IMAGE", "TEXT"],
-                    ),
-                )
-            except errors.APIError as exc:
-                if exc.code == 429:
-                    raise ImageRateLimitError(
-                        "Gemini image rate limit exceeded."
-                    ) from exc
-                if exc.code in {408, 504}:
-                    raise ImageTimeoutError(
-                        "Gemini image generation timed out."
-                    ) from exc
-                raise ImageAPIError(
-                    f"Gemini image request failed with status {exc.code}."
-                ) from exc
-            except httpx.TimeoutException as exc:
-                raise ImageTimeoutError(
-                    "Gemini image generation timed out."
-                ) from exc
-            except TimeoutError as exc:
-                raise ImageTimeoutError(
-                    "Gemini image generation timed out."
-                ) from exc
-
-            return self._parse_image_response(response, prompt)
-        finally:
-            if self._owns_client:
-                self.close()
-
-    def _parse_image_response(self, response: Any, prompt: str) -> GeneratedImage:
-        candidates = getattr(response, "candidates", None) or []
-        if not candidates:
-            raise ImageResponseError("Gemini image response has no candidates.")
-
-        content = getattr(candidates[0], "content", None)
-        parts = getattr(content, "parts", None) or []
-        for part in parts:
-            inline_data = getattr(part, "inline_data", None)
-            if inline_data is None:
-                continue
-            data = getattr(inline_data, "data", None)
-            mime_type = (getattr(inline_data, "mime_type", None) or "").lower()
-            if not data:
-                continue
-            image_bytes = self._coerce_image_bytes(data)
-            if not image_bytes:
-                continue
-            if not mime_type:
-                mime_type = "image/png"
-            if mime_type == "image/jpg":
-                mime_type = "image/jpeg"
-            if mime_type not in SUPPORTED_IMAGE_MIME_TYPES:
-                raise ImageResponseError(
-                    f"Unsupported generated image type: {mime_type}."
-                )
-            return GeneratedImage(
-                image_bytes=image_bytes,
-                mime_type=mime_type,
+            response = self._get_client().images.generate(
                 model=self.model,
-                prompt=prompt,
+                prompt=cleaned_prompt,
+                n=1,
+                size=INSTAGRAM_IMAGE_SIZE,
+                quality=self.quality,
+                output_format=OPENAI_IMAGE_OUTPUT_FORMAT,
             )
-
-        raise ImageResponseError("Gemini image response contains no image data.")
-
-    @staticmethod
-    def _coerce_image_bytes(data: Any) -> bytes:
-        if isinstance(data, bytes):
-            return data
-        if isinstance(data, bytearray):
-            return bytes(data)
-        if isinstance(data, str):
-            try:
-                return base64.b64decode(data, validate=True)
-            except (binascii.Error, ValueError) as exc:
-                raise ImageResponseError(
-                    "Gemini image data is not valid base64."
+        except openai.AuthenticationError as exc:
+            logger.error("OpenAI image authentication failed.")
+            raise ImageAuthenticationError(
+                "OpenAI image authentication failed."
+            ) from exc
+        except openai.PermissionDeniedError as exc:
+            logger.error("OpenAI image permission denied.")
+            raise ImageAuthenticationError(
+                "OpenAI image permission denied."
+            ) from exc
+        except openai.RateLimitError as exc:
+            code = _error_code(exc)
+            if _is_insufficient_quota(exc):
+                logger.error(
+                    "OpenAI image quota exhausted code=%s",
+                    code or "unknown",
+                )
+                raise ImageBudgetError(
+                    "OpenAI API quota or billing is insufficient."
                 ) from exc
-        return b""
+            logger.warning(
+                "OpenAI image rate limited code=%s",
+                code or "unknown",
+            )
+            raise ImageRateLimitError(
+                "OpenAI image rate limit exceeded."
+            ) from exc
+        except openai.APITimeoutError as exc:
+            logger.error("OpenAI image request timed out.")
+            raise ImageTimeoutError("OpenAI image request timed out.") from exc
+        except openai.APIConnectionError as exc:
+            logger.error("OpenAI image connection failed.")
+            raise ImageAPIError(
+                "Could not reach the OpenAI image API."
+            ) from exc
+        except openai.APIStatusError as exc:
+            code = _error_code(exc)
+            if exc.status_code in (401, 403):
+                logger.error(
+                    "OpenAI image auth error status=%s code=%s",
+                    exc.status_code,
+                    code or "unknown",
+                )
+                raise ImageAuthenticationError(
+                    "OpenAI image authentication or permission failed."
+                ) from exc
+            if exc.status_code == 402 or _is_insufficient_quota(exc):
+                logger.error(
+                    "OpenAI image billing error status=%s code=%s",
+                    exc.status_code,
+                    code or "unknown",
+                )
+                raise ImageBudgetError(
+                    "OpenAI API quota or billing is insufficient."
+                ) from exc
+            if exc.status_code == 429:
+                logger.warning(
+                    "OpenAI image rate limited status=%s code=%s",
+                    exc.status_code,
+                    code or "unknown",
+                )
+                raise ImageRateLimitError(
+                    "OpenAI image rate limit exceeded."
+                ) from exc
+            logger.error(
+                "OpenAI image API error status=%s code=%s",
+                exc.status_code,
+                code or "unknown",
+            )
+            raise ImageAPIError(
+                "OpenAI image request failed."
+            ) from exc
+        except openai.OpenAIError as exc:
+            logger.error(
+                "OpenAI image SDK error: %s",
+                type(exc).__name__,
+            )
+            raise ImageAPIError("OpenAI image request failed.") from exc
+
+        image_bytes = _decode_image(response)
+        return GeneratedImage(
+            image_bytes=image_bytes,
+            mime_type=OPENAI_IMAGE_MIME_TYPE,
+            model=self.model,
+            prompt=cleaned_prompt,
+        )
 
     def close(self) -> None:
-        if self._client is None:
-            return
-        close = getattr(self._client, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:
-                logger.debug("Failed to close the Gemini image client.")
-        self._client = None
+        if self._owns_client and self._client is not None:
+            self._client.close()
+            self._client = None
 
 
-def get_gemini_image_service() -> GeminiImageService:
-    return GeminiImageService()
+GeminiImageService = OpenAIImageService
+
+
+def get_openai_image_service() -> OpenAIImageService:
+    return OpenAIImageService()
+
+
+get_gemini_image_service = get_openai_image_service

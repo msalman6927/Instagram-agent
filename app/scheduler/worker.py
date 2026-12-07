@@ -19,6 +19,10 @@ from app.services.instagram_publisher import (
     PublishingService,
     PublishingUncertainError,
 )
+from app.services.temporary_images import (
+    ImageCleanupResult,
+    cleanup_temporary_images,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +101,7 @@ def process_due_posts(
     now: datetime | None = None,
     batch_size: int | None = None,
     worker_id: str | None = None,
+    cleanup_images: bool = True,
 ) -> dict[str, Any]:
     session_factory = session_factory or get_session_factory()
     service_factory = publishing_service_factory or (
@@ -104,8 +109,18 @@ def process_due_posts(
     )
     worker_id = worker_id or f"worker-{uuid4()}"
     now = now or datetime.now(timezone.utc)
+    cleanup_result = ImageCleanupResult()
 
     with session_factory() as session:
+        if cleanup_images:
+            try:
+                cleanup_result = cleanup_temporary_images(session, now=now)
+            except Exception as exc:
+                session.rollback()
+                logger.error(
+                    "Image cleanup cycle failed: %s",
+                    type(exc).__name__,
+                )
         claimed_ids = claim_due_posts(
             session,
             now=now,
@@ -162,6 +177,10 @@ def process_due_posts(
         "published": published,
         "failed": failed,
         "uncertain": uncertain,
+        "images_scanned": cleanup_result.scanned,
+        "images_deleted": cleanup_result.deleted,
+        "images_retained": cleanup_result.retained,
+        "image_cleanup_failed": cleanup_result.failed,
     }
 
 
@@ -193,6 +212,12 @@ def run_worker(
                     len(result["published"]),
                     len(result["failed"]),
                     len(result["uncertain"]),
+                )
+            if result["images_deleted"]:
+                logger.info(
+                    "Temporary image cleanup deleted=%s scanned=%s",
+                    result["images_deleted"],
+                    result["images_scanned"],
                 )
         if once:
             return

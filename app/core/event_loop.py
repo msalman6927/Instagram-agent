@@ -8,15 +8,15 @@ from typing import Any, TypeVar
 T = TypeVar("T")
 
 
-def selector_loop_factory(
-    use_subprocess: bool = False,
-) -> type[asyncio.AbstractEventLoop]:
-    """Return a psycopg-compatible event loop class for uvicorn.
+def selector_loop_factory(*_args: Any, **_kwargs: Any) -> asyncio.AbstractEventLoop:
+    """Create a psycopg-compatible event loop for uvicorn's ``--loop``.
 
     psycopg's async mode does not support the default ProactorEventLoop on
-    Windows. Uvicorn 0.54+ accepts a loop factory via ``--loop``.
+    Windows. For a custom ``--loop`` import, uvicorn calls this factory and
+    uses its return value directly as the event loop, so it must return an
+    instance rather than a loop class.
     """
-    return asyncio.SelectorEventLoop
+    return asyncio.SelectorEventLoop()
 
 
 def configure_windows_event_loop() -> None:

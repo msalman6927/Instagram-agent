@@ -12,6 +12,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -99,6 +100,10 @@ class ContentDraft(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
         order_by="ApprovalEvent.created_at",
+    )
+    temporary_images: Mapped[list[TemporaryImage]] = relationship(
+        back_populates="draft",
+        passive_deletes=True,
     )
 
     def __repr__(self) -> str:
@@ -452,6 +457,86 @@ class PublishingLog(Base):
 
     def __repr__(self) -> str:
         return f"PublishingLog(id={self.id!r}, status={self.status!r})"
+
+
+class TemporaryImage(Base):
+    __tablename__ = "temporary_images"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('active', 'deleted')",
+            name="status",
+        ),
+        Index(
+            "ix_temporary_images_status_cleanup_eligible_at",
+            "status",
+            "cleanup_eligible_at",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    draft_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("content_drafts.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    reference_id: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, index=True
+    )
+    path: Mapped[str] = mapped_column(
+        String(512), nullable=False, unique=True, index=True
+    )
+    token_hash: Mapped[str] = mapped_column(
+        String(64), nullable=False, unique=True, index=True
+    )
+    image_data: Mapped[bytes | None] = mapped_column(
+        LargeBinary, nullable=True
+    )
+    mime_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="active", index=True
+    )
+    cleanup_eligible_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cleanup_reason: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
+    cleanup_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    last_cleanup_error: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        onupdate=utcnow,
+        server_default=func.now(),
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    draft: Mapped[ContentDraft | None] = relationship(
+        back_populates="temporary_images"
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"TemporaryImage(id={self.id!r}, status={self.status!r}, "
+            f"draft_id={self.draft_id!r})"
+        )
 
 
 class ChatMessage(Base):

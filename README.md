@@ -132,13 +132,22 @@ Checkpoints use the official `langgraph-checkpoint-postgres` tables in the same 
 
 ### Image storage
 
+Generated images are temporarily stored as `BYTEA` in the configured PostgreSQL database and served through a tokenized public endpoint:
+
+```dotenv
+STORAGE_BACKEND=postgres
+PUBLIC_BASE_URL=https://your-domain.example
+```
+
+`PUBLIC_BASE_URL` must be a public HTTP(S) origin reachable by Meta. The generated URL points to `/api/images/{token}` and never assumes `localhost` is reachable. The token is stored hashed; only the URL returned to the workflow contains it.
+
+Local and S3-compatible backends remain available for development or legacy deployments:
+
 ```dotenv
 STORAGE_BACKEND=local
 STORAGE_LOCAL_DIR=media
 STORAGE_PUBLIC_BASE_URL=
 ```
-
-For S3-compatible storage:
 
 ```dotenv
 STORAGE_BACKEND=s3
@@ -151,7 +160,18 @@ STORAGE_S3_PREFIX=instagram
 STORAGE_PUBLIC_BASE_URL=https://cdn.example.com
 ```
 
-`boto3` is optional and only required for `STORAGE_BACKEND=s3`; the S3 adapter imports it lazily. `STORAGE_PUBLIC_BASE_URL` must be a public HTTPS origin reachable by Meta. Local files are not served by FastAPI; if you use local storage for real publishing, expose the directory through an HTTPS host/CDN and set `STORAGE_PUBLIC_BASE_URL`. Publishing rejects non-HTTPS image URLs.
+The scheduler worker runs lifecycle cleanup for temporary database images. Pending/approved drafts, active publications, and failed or uncertain publishing attempts retain their images. Rejected drafts, replaced images, successfully published images after a grace period, and expired/orphaned drafts are eligible for deletion. Cleanup wipes the stored bytes and marks the row `deleted`, so the public endpoint returns `404` and repeated cleanup remains idempotent.
+
+```dotenv
+TEMPORARY_IMAGE_PUBLISHED_GRACE_SECONDS=3600
+TEMPORARY_IMAGE_REJECTED_GRACE_SECONDS=0
+TEMPORARY_IMAGE_REPLACED_GRACE_SECONDS=0
+TEMPORARY_IMAGE_DRAFT_TTL_SECONDS=604800
+TEMPORARY_IMAGE_ORPHAN_TTL_SECONDS=86400
+TEMPORARY_IMAGE_CLEANUP_BATCH_SIZE=20
+```
+
+`boto3` is optional and only required for `STORAGE_BACKEND=s3`; the S3 adapter imports it lazily. Publishing rejects non-HTTPS image URLs.
 
 ### Meta / Instagram
 
@@ -395,6 +415,7 @@ There are no automated live Meta or Tavily tests because they require real accou
 - `scheduled_posts`: draft link, account, schedule, approval/publishing status, idempotency key, lease, attempt limits and error state.
 - `publishing_attempts`: per-attempt container/media IDs, status, errors and response metadata.
 - `publishing_logs`: legacy-compatible publication logs linked to attempts.
+- `temporary_images`: tokenized generated image bytes (`BYTEA`) with draft/thread association, lifecycle status, cleanup eligibility and retry metadata.
 - `chat_messages`: conversation history.
 
 All primary keys are UUIDs. Timestamps are UTC-aware in PostgreSQL. Foreign keys use explicit delete behavior, and indexes cover hashes, statuses, scheduled-time lookups, idempotency keys and worker leases.

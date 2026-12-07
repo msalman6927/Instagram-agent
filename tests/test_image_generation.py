@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 from types import SimpleNamespace
 
+import openai
 import pytest
 
+from app.agents.generation_nodes import make_image_generation_node
+from app.schemas.generation import ContentPackage
 from app.services.gemini_image import (
-    GeminiImageService,
+    ImageAPIError,
+    ImageAuthenticationError,
+    ImageBudgetError,
     ImageNotConfiguredError,
+    ImageRateLimitError,
     ImageResponseError,
+    ImageTimeoutError,
+    OpenAIImageService,
 )
 from app.services.storage import (
     LocalStorageBackend,
@@ -17,90 +26,282 @@ from app.services.storage import (
     is_public_https_url,
 )
 
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"test-png-payload-1234567890"
+ALT_PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"alternate-png-payload-0987654321"
 
-class FakeModels:
-    def __init__(self, response) -> None:
-        self.response = response
+
+class FakeImages:
+    def __init__(self, result=None, error: Exception | None = None) -> None:
+        self.result = result
+        self.error = error
         self.calls = []
 
-    def generate_content(self, **kwargs):
+    def generate(self, **kwargs):
         self.calls.append(kwargs)
-        return self.response
+        if self.error is not None:
+            raise self.error
+        return self.result
 
 
-class FakeClient:
-    def __init__(self, response) -> None:
-        self.models = FakeModels(response)
+class FakeOpenAIClient:
+    def __init__(self, result=None, error: Exception | None = None) -> None:
+        self.images = FakeImages(result=result, error=error)
         self.closed = False
 
     def close(self) -> None:
         self.closed = True
 
 
-def response_with_image(data: bytes | str, mime_type: str):
-    return SimpleNamespace(
-        candidates=[
-            SimpleNamespace(
-                content=SimpleNamespace(
-                    parts=[
-                        SimpleNamespace(
-                            inline_data=SimpleNamespace(
-                                data=data,
-                                mime_type=mime_type,
-                            )
-                        )
-                    ]
-                )
-            )
-        ]
+def image_result(image_bytes: bytes) -> SimpleNamespace:
+    encoded = base64.b64encode(image_bytes).decode("ascii")
+    return SimpleNamespace(data=[SimpleNamespace(b64_json=encoded)])
+
+
+def status_error(
+    error_type,
+    status_code: int,
+    code: str | None,
+    message: str = "OpenAI request failed",
+):
+    request = SimpleNamespace(
+        method="POST",
+        url="https://api.openai.com/v1/images/generations",
+        headers={},
     )
+    response = SimpleNamespace(
+        status_code=status_code,
+        headers={},
+        request=request,
+        history=[],
+        next_request=None,
+    )
+    body = {"code": code, "message": message} if code else {"message": message}
+    return error_type(message, response=response, body=body)
 
 
-def test_generate_image_returns_bytes() -> None:
-    client = FakeClient(response_with_image(b"png-bytes", "image/png"))
-    service = GeminiImageService(
-        model="gemini-2.5-flash-image",
+def test_generate_image_returns_decoded_bytes_and_request_options() -> None:
+    client = FakeOpenAIClient(result=image_result(PNG_BYTES))
+    service = OpenAIImageService(
+        api_key="test-openai-key",
+        model="gpt-image-2.6-flare",
+        quality="low",
         client=client,
     )
 
     image = service.generate_image("A bright library scene.")
 
-    assert image.image_bytes == b"png-bytes"
+    assert image.image_bytes == PNG_BYTES
     assert image.mime_type == "image/png"
     assert image.prompt == "A bright library scene."
-    assert client.models.calls[0]["model"] == "gemini-2.5-flash-image"
+    assert image.model == "gpt-image-2.6-flare"
+    assert client.images.calls[0] == {
+        "model": "gpt-image-2.6-flare",
+        "prompt": "A bright library scene.",
+        "n": 1,
+        "size": "1024x1536",
+        "quality": "low",
+        "output_format": "png",
+    }
 
 
-def test_generate_image_decodes_base64_string() -> None:
-    encoded = base64.b64encode(b"jpeg-bytes").decode("ascii")
-    client = FakeClient(response_with_image(encoded, "image/jpeg"))
-    service = GeminiImageService(client=client)
+def test_generate_image_decodes_base64_payload() -> None:
+    client = FakeOpenAIClient(result=image_result(ALT_PNG_BYTES))
+    service = OpenAIImageService(api_key="test-key", client=client)
 
     image = service.generate_image("A scene.")
 
-    assert image.image_bytes == b"jpeg-bytes"
-    assert image.mime_type == "image/jpeg"
+    assert image.image_bytes == ALT_PNG_BYTES
 
 
-def test_generate_image_requires_image_data() -> None:
-    client = FakeClient(SimpleNamespace(candidates=[]))
-    service = GeminiImageService(client=client)
-
-    with pytest.raises(ImageResponseError):
-        service.generate_image("A scene.")
-
-
-def test_generate_image_rejects_unsupported_mime_type() -> None:
-    client = FakeClient(response_with_image(b"data", "image/gif"))
-    service = GeminiImageService(client=client)
-
-    with pytest.raises(ImageResponseError):
-        service.generate_image("A scene.")
-
-
-def test_image_service_requires_api_key() -> None:
+def test_generate_image_requires_configured_api_key() -> None:
     with pytest.raises(ImageNotConfiguredError):
-        GeminiImageService(api_key="", timeout_seconds=1)
+        OpenAIImageService(api_key="", timeout_seconds=1)
+
+
+def test_generate_image_maps_authentication_failure_without_retry() -> None:
+    client = FakeOpenAIClient(
+        error=status_error(openai.AuthenticationError, 401, "invalid_api_key")
+    )
+    service = OpenAIImageService(api_key="test-key", client=client)
+
+    with pytest.raises(ImageAuthenticationError):
+        service.generate_image("A scene.")
+
+    assert len(client.images.calls) == 1
+
+
+def test_generate_image_maps_insufficient_quota() -> None:
+    client = FakeOpenAIClient(
+        error=status_error(
+            openai.RateLimitError,
+            429,
+            "insufficient_quota",
+            "You exceeded your current quota.",
+        )
+    )
+    service = OpenAIImageService(api_key="test-key", client=client)
+
+    with pytest.raises(ImageBudgetError):
+        service.generate_image("A scene.")
+
+    assert len(client.images.calls) == 1
+
+
+def test_generate_image_maps_rate_limit_without_retry() -> None:
+    client = FakeOpenAIClient(
+        error=status_error(
+            openai.RateLimitError,
+            429,
+            "rate_limit_exceeded",
+            "Slow down",
+        )
+    )
+    service = OpenAIImageService(api_key="test-key", client=client)
+
+    with pytest.raises(ImageRateLimitError):
+        service.generate_image("A scene.")
+
+    assert len(client.images.calls) == 1
+
+
+def test_generate_image_maps_timeout() -> None:
+    request = SimpleNamespace(
+        method="POST",
+        url="https://api.openai.com/v1/images/generations",
+        headers={},
+    )
+    client = FakeOpenAIClient(error=openai.APITimeoutError(request=request))
+    service = OpenAIImageService(
+        api_key="test-key",
+        timeout_seconds=1,
+        client=client,
+    )
+
+    with pytest.raises(ImageTimeoutError):
+        service.generate_image("A scene.")
+
+
+def test_generate_image_maps_network_error() -> None:
+    request = SimpleNamespace(
+        method="POST",
+        url="https://api.openai.com/v1/images/generations",
+        headers={},
+    )
+    client = FakeOpenAIClient(
+        error=openai.APIConnectionError(message="no route", request=request)
+    )
+    service = OpenAIImageService(api_key="test-key", client=client)
+
+    with pytest.raises(ImageAPIError):
+        service.generate_image("A scene.")
+
+
+def test_generate_image_maps_server_error() -> None:
+    client = FakeOpenAIClient(
+        error=status_error(openai.InternalServerError, 500, "server_error")
+    )
+    service = OpenAIImageService(api_key="test-key", client=client)
+
+    with pytest.raises(ImageAPIError):
+        service.generate_image("A scene.")
+
+
+def test_generate_image_rejects_empty_response() -> None:
+    client = FakeOpenAIClient(result=SimpleNamespace(data=[]))
+    service = OpenAIImageService(api_key="test-key", client=client)
+
+    with pytest.raises(ImageResponseError):
+        service.generate_image("A scene.")
+
+
+def test_generate_image_rejects_missing_base64() -> None:
+    client = FakeOpenAIClient(
+        result=SimpleNamespace(data=[SimpleNamespace(b64_json=None)])
+    )
+    service = OpenAIImageService(api_key="test-key", client=client)
+
+    with pytest.raises(ImageResponseError):
+        service.generate_image("A scene.")
+
+
+def test_generate_image_rejects_invalid_base64() -> None:
+    client = FakeOpenAIClient(
+        result=SimpleNamespace(data=[SimpleNamespace(b64_json="not-base64$$$")])
+    )
+    service = OpenAIImageService(api_key="test-key", client=client)
+
+    with pytest.raises(ImageResponseError):
+        service.generate_image("A scene.")
+
+
+def test_generate_image_rejects_non_png_bytes() -> None:
+    encoded = base64.b64encode(b"not-a-real-png-image").decode("ascii")
+    client = FakeOpenAIClient(
+        result=SimpleNamespace(data=[SimpleNamespace(b64_json=encoded)])
+    )
+    service = OpenAIImageService(api_key="test-key", client=client)
+
+    with pytest.raises(ImageResponseError):
+        service.generate_image("A scene.")
+
+
+def test_openai_image_passes_into_existing_local_storage(tmp_path) -> None:
+    client = FakeOpenAIClient(result=image_result(PNG_BYTES))
+    service = OpenAIImageService(api_key="test-key", client=client)
+    storage = LocalStorageBackend(
+        base_dir=str(tmp_path),
+        public_base_url="https://cdn.example.com/media",
+    )
+
+    image = service.generate_image("A scene.")
+    stored = storage.save_image("draft-id", image.image_bytes, image.mime_type)
+
+    assert stored.public_url.startswith(
+        "https://cdn.example.com/media/draft-id/"
+    )
+    assert stored.public_url.endswith(".png")
+    assert (tmp_path / stored.path).read_bytes() == PNG_BYTES
+
+
+def test_image_generation_node_uses_openai_and_existing_storage(tmp_path) -> None:
+    content = ContentPackage(
+        caption="A calm morning.",
+        hashtags=["#morning"],
+        image_prompt="A calm sunrise over a lake.",
+        image_alt_text="Sunrise over a lake.",
+        content_format="single_image",
+    )
+
+    def image_service_factory():
+        return OpenAIImageService(
+            api_key="test-key",
+            client=FakeOpenAIClient(result=image_result(PNG_BYTES)),
+        )
+
+    node = make_image_generation_node(
+        image_service_factory=image_service_factory,
+        storage_factory=lambda: LocalStorageBackend(
+            base_dir=str(tmp_path),
+            public_base_url="https://cdn.example.com/media",
+        ),
+    )
+
+    result = asyncio.run(
+        node(
+            {
+                "thread_id": "thread-1",
+                "generated_content": content.model_dump(),
+            }
+        )
+    )
+
+    assert result["current_step"] == "image_complete"
+    assert result["workflow_status"] == "image_completed"
+    assert result["error_code"] is None
+    assert result["image_url"].startswith(
+        "https://cdn.example.com/media/thread-1/"
+    )
+    assert (tmp_path / result["image_path"]).read_bytes() == PNG_BYTES
 
 
 def test_local_storage_writes_file_and_builds_public_url(tmp_path) -> None:

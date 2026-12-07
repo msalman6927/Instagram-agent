@@ -31,6 +31,12 @@ from app.services.draft_service import (
 from app.services.gemini import get_gemini_service
 from app.services.gemini_image import get_gemini_image_service
 from app.services.storage import get_storage_service
+from app.services.temporary_images import (
+    associate_images_with_draft,
+    mark_draft_images_for_cleanup,
+    retain_current_image,
+)
+from app.core.config import settings
 
 router = APIRouter(prefix="/api/drafts", tags=["drafts"])
 
@@ -123,6 +129,7 @@ def approve_draft_endpoint(
         actor=payload.actor or "admin",
         reason=payload.reason,
     )
+    retain_current_image(db, draft)
     db.commit()
     db.refresh(draft)
     return draft
@@ -144,6 +151,12 @@ def reject_draft_endpoint(
         draft,
         reason=payload.reason,
         actor=payload.actor or "admin",
+    )
+    mark_draft_images_for_cleanup(
+        db,
+        draft.id,
+        delay_seconds=settings.temporary_image_rejected_grace_seconds,
+        reason="rejected",
     )
     db.commit()
     db.refresh(draft)
@@ -215,6 +228,7 @@ def regenerate_draft(
 
     image_url = draft.image_url
     image_path = draft.image_path
+    generated_image_path: str | None = None
     pack: ContentPackage
 
     if payload.regenerate_content:
@@ -257,6 +271,7 @@ def regenerate_draft(
         )
         image_url = stored.public_url
         image_path = stored.path
+        generated_image_path = stored.path
 
     apply_generated_content(
         draft,
@@ -271,6 +286,13 @@ def regenerate_draft(
         source="revised",
         change_note=payload.change_note,
     )
+    if generated_image_path is not None:
+        associate_images_with_draft(
+            db,
+            draft.id,
+            reference_id=str(draft.id),
+            current_path=generated_image_path,
+        )
     db.commit()
     db.refresh(draft)
     return draft

@@ -5,6 +5,7 @@ import requests
 from tavily import errors as tavily_errors
 
 from app.services.tavily_research import (
+    TavilyAccessDeniedError,
     TavilyAPIError,
     TavilyAuthenticationError,
     TavilyNetworkError,
@@ -186,6 +187,70 @@ def test_search_handles_transport_rate_limit_without_retry() -> None:
         service.search("latest AI trends")
 
     assert len(fake_client.calls) == 1
+
+
+def test_search_handles_transport_unauthorized_as_authentication() -> None:
+    fake_client = FakeTavilyClient(errors=[http_error(401)])
+    service = build_service(fake_client)
+
+    with pytest.raises(TavilyAuthenticationError):
+        service.search("latest AI trends")
+
+    assert len(fake_client.calls) == 1
+
+
+@pytest.mark.parametrize("status_code", [403, 432, 433])
+def test_search_handles_transport_forbidden_as_access_denied(
+    status_code: int,
+) -> None:
+    fake_client = FakeTavilyClient(errors=[http_error(status_code)])
+    service = build_service(fake_client)
+
+    with pytest.raises(TavilyAccessDeniedError):
+        service.search("latest AI trends")
+
+    assert len(fake_client.calls) == 1
+
+
+def test_search_handles_sdk_forbidden_as_access_denied() -> None:
+    fake_client = FakeTavilyClient(
+        errors=[tavily_errors.ForbiddenError("forbidden")]
+    )
+    service = build_service(fake_client)
+
+    with pytest.raises(TavilyAccessDeniedError):
+        service.search("latest AI trends")
+
+    assert len(fake_client.calls) == 1
+
+
+def test_search_with_configured_key_uses_key_without_auth_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_client = FakeTavilyClient(
+        response=search_payload([result_payload()])
+    )
+    received: list[dict] = []
+
+    def factory(**kwargs):
+        received.append(kwargs)
+        return fake_client
+
+    monkeypatch.setattr(
+        "app.services.tavily_research.TavilyClient",
+        factory,
+    )
+    service = TavilyResearchService(
+        api_key="tvly-valid-looking-key",
+        search_depth="basic",
+        default_max_results=5,
+        timeout_seconds=20,
+    )
+
+    results = service.search("latest AI trends")
+
+    assert len(results) == 1
+    assert received == [{"api_key": "tvly-valid-looking-key"}]
 
 
 def test_search_handles_sdk_timeout_without_retry() -> None:

@@ -102,6 +102,7 @@ class WorkflowCheckpointManager:
             timeout=timeout_seconds,
             open=False,
             name="instagram-workflow-checkpoint",
+            check=AsyncConnectionPool.check_connection,
             kwargs={
                 "autocommit": True,
                 "prepare_threshold": 0,

@@ -185,9 +185,13 @@ class TavilyResearchService:
                     raise TavilyRateLimitError(
                         "Tavily rate limit exceeded."
                     ) from exc
-                if status in {401, 403}:
+                if status == 401:
                     raise TavilyAuthenticationError(
                         "Tavily API credentials are invalid."
+                    ) from exc
+                if status in {403, 432, 433}:
+                    raise TavilyAccessDeniedError(
+                        "Tavily API access was denied."
                     ) from exc
                 raise TavilyAPIError(
                     f"Tavily API request failed with status {status}."

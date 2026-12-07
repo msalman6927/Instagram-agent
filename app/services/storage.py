@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import hashlib
 import logging
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 from urllib.parse import urljoin, urlparse
 from uuid import uuid4
 
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
 from app.core.config import settings
+from app.database.models import TemporaryImage, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +22,8 @@ MIME_EXTENSIONS = {
     "image/jpeg": ".jpg",
     "image/webp": ".webp",
 }
+
+TOKEN_BYTES = 32
 
 
 class StorageError(RuntimeError):
@@ -34,6 +42,8 @@ class StoredImage:
     public_url: str | None
     mime_type: str
     size_bytes: int
+    image_id: str | None = None
+    storage_backend: str | None = None
 
 
 class StorageBackend(Protocol):
@@ -43,6 +53,24 @@ class StorageBackend(Protocol):
         image_bytes: bytes,
         mime_type: str,
     ) -> StoredImage: ...
+
+
+def generate_image_token() -> str:
+    return secrets.token_urlsafe(TOKEN_BYTES)
+
+
+def hash_image_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def build_public_image_url(base_url: str | None, token: str) -> str:
+    parsed = urlparse(base_url or "")
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise StorageConfigurationError(
+            "PUBLIC_BASE_URL must be a public http(s) URL."
+        )
+    base = (base_url or "").rstrip("/")
+    return urljoin(f"{base}/", f"api/images/{token}")
 
 
 def is_public_https_url(value: str | None) -> bool:
@@ -177,7 +205,71 @@ class S3StorageBackend:
         )
 
 
+class PostgresStorageBackend:
+    def __init__(
+        self,
+        session_factory: Callable[[], Session],
+        public_base_url: str | None = None,
+    ) -> None:
+        self.session_factory = session_factory
+        self.public_base_url = (public_base_url or "").rstrip("/") or None
+
+    def save_image(
+        self,
+        draft_id: str,
+        image_bytes: bytes,
+        mime_type: str,
+    ) -> StoredImage:
+        if mime_type not in MIME_EXTENSIONS:
+            raise StorageError(f"Unsupported image type: {mime_type}.")
+
+        token = generate_image_token()
+        public_url = build_public_image_url(self.public_base_url, token)
+        image_id = uuid4()
+        path = f"postgres/{image_id}"
+        image = TemporaryImage(
+            id=image_id,
+            reference_id=str(draft_id)[:128] or None,
+            path=path,
+            token_hash=hash_image_token(token),
+            image_data=image_bytes,
+            mime_type=mime_type,
+            size_bytes=len(image_bytes),
+            status="active",
+            created_at=utcnow(),
+            updated_at=utcnow(),
+        )
+
+        try:
+            with self.session_factory() as db:
+                db.add(image)
+                db.commit()
+        except SQLAlchemyError as exc:
+            logger.error(
+                "PostgreSQL image storage failed: %s",
+                type(exc).__name__,
+            )
+            raise StorageError("Generated image could not be stored.") from exc
+
+        return StoredImage(
+            path=path,
+            public_url=public_url,
+            mime_type=mime_type,
+            size_bytes=len(image_bytes),
+            image_id=str(image_id),
+            storage_backend="postgres",
+        )
+
+
 def get_storage_service() -> StorageBackend:
+    public_base_url = settings.effective_public_base_url
+    if settings.storage_backend == "postgres":
+        from app.database.session import get_session_factory
+
+        return PostgresStorageBackend(
+            session_factory=get_session_factory(),
+            public_base_url=public_base_url,
+        )
     if settings.storage_backend == "s3":
         if not settings.storage_s3_bucket:
             raise StorageConfigurationError(
@@ -190,9 +282,9 @@ def get_storage_service() -> StorageBackend:
             endpoint_url=settings.storage_s3_endpoint_url,
             access_key_id=settings.storage_s3_access_key_id,
             secret_access_key=settings.storage_s3_secret_access_key,
-            public_base_url=settings.storage_public_base_url,
+            public_base_url=public_base_url,
         )
     return LocalStorageBackend(
         base_dir=settings.storage_local_dir,
-        public_base_url=settings.storage_public_base_url,
+        public_base_url=public_base_url,
     )

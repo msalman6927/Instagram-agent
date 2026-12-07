@@ -19,6 +19,7 @@ from app.services.gemini import (
     GeminiTimeoutError,
 )
 from app.services.tavily_research import (
+    TavilyAccessDeniedError,
     TavilyAuthenticationError,
     TavilyBadRequestError,
     TavilyNetworkError,
@@ -44,6 +45,8 @@ def _research_error_code(exc: TavilyResearchError) -> str:
         return "tavily_not_configured"
     if isinstance(exc, TavilyAuthenticationError):
         return "tavily_authentication"
+    if isinstance(exc, TavilyAccessDeniedError):
+        return "tavily_access_denied"
     if isinstance(exc, TavilyBadRequestError):
         return "tavily_bad_request"
     if isinstance(exc, TavilyRateLimitError):

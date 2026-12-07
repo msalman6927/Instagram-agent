@@ -9,15 +9,17 @@ from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
 from app.agents.content_workflow import ContentWorkflowRuntime
+from app.agents.generation_nodes import _persist_draft
+from app.agents.state import create_initial_state
 from app.api.routes.workflows import get_workflow_runtime
 from app.main import app
-from app.database.models import ContentDraft
+from app.database.models import ContentDraft, TemporaryImage
 from app.schemas.content_plan import ContentPlan
 from app.schemas.generation import ContentPackage
 from app.schemas.research import ResearchResult
 from app.services.gemini import GeminiAPIError
 from app.services.gemini_image import GeneratedImage, ImageAPIError
-from app.services.storage import StoredImage
+from app.services.storage import PostgresStorageBackend, StoredImage
 
 
 def valid_result() -> ResearchResult:
@@ -301,3 +303,140 @@ def test_full_workflow_api_returns_pending_approval_draft(
     assert payload["workflow_status"] == "completed"
     assert payload["draft_id"]
     assert payload["generated_content"]["caption"] == valid_package().caption
+
+
+def test_full_workflow_links_postgres_image_to_draft(db_engine) -> None:
+    factory = sessionmaker(
+        bind=db_engine,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    storage = PostgresStorageBackend(
+        factory,
+        public_base_url="https://media.example.com",
+    )
+    runtime = make_runtime(
+        db_engine,
+        StubGenerationService(valid_package()),
+        StubImageService(),
+        storage,
+    )
+
+    result = asyncio.run(
+        runtime.start_generation_workflow("Create a post about AI in education.")
+    )
+
+    assert result["workflow_status"] == "completed"
+    assert result["image_url"].startswith(
+        "https://media.example.com/api/images/"
+    )
+    with factory() as session:
+        draft = session.scalar(select(ContentDraft))
+        image = session.scalar(select(TemporaryImage))
+        assert draft is not None
+        assert image is not None
+        assert image.draft_id == draft.id
+        assert image.reference_id == result["thread_id"]
+        assert image.path == draft.image_path
+        assert image.status == "active"
+
+
+def test_persist_draft_with_local_image_path_and_no_url(db_engine) -> None:
+    factory = sessionmaker(bind=db_engine, autoflush=False, expire_on_commit=False)
+    plan = ContentPlan(
+        topic="5 AI tools university students should know in 2026",
+        target_audience="University and college students",
+        content_angle="Educational breakdown of essential AI tools",
+        content_type="carousel",
+        visual_concept="Clean slide designs with bold tool names and icons",
+        key_points=[
+            "ChatGPT is useful for learning and writing",
+            "Google Gemini helps explore complex ideas",
+            "Canva AI streamlines presentation design",
+            "Perplexity AI supports source-backed research",
+            "Microsoft Copilot boosts productivity",
+        ],
+        suggested_caption_direction="Encourage students to study smarter",
+        suggested_tone="Educational",
+    )
+    package = ContentPackage(
+        caption="Stop studying harder and start studying smarter in 2026!",
+        hashtags=["#aitools", "#artificialintelligence", "#studysmart"],
+        image_prompt="A clean modern carousel mockup on a student desk.",
+        image_alt_text="A flat lay of a student desk with a carousel mockup.",
+        content_format="carousel",
+    )
+    thread_id = str(uuid4())
+    state = create_initial_state(thread_id, "Create an Instagram carousel.")
+    state.update(
+        {
+            "research_results": [
+                {
+                    "title": "Example",
+                    "url": "https://example.com/post",
+                    "content": "Example research content.",
+                    "score": 0.5,
+                    "published_date": None,
+                }
+            ],
+            "content_plan": plan.model_dump(mode="json"),
+            "generated_content": package.model_dump(mode="json"),
+            "image_path": "media/test-image.png",
+            "image_url": None,
+            "image_mime_type": "image/png",
+            "current_step": "image_complete",
+            "workflow_status": "image_completed",
+        }
+    )
+
+    result = _persist_draft(factory, state)
+
+    assert result["workflow_status"] == "completed"
+    assert result["current_step"] == "completed"
+    assert result["error_message"] is None
+    assert result["error_code"] is None
+    assert result["draft_id"]
+    assert result["content_hash"]
+
+    with factory() as session:
+        draft = session.scalar(
+            select(ContentDraft).where(ContentDraft.thread_id == thread_id)
+        )
+        assert draft is not None
+        assert draft.status == "pending_approval"
+        assert draft.caption == package.caption
+        assert draft.hashtags == package.hashtags
+        assert draft.image_path == "media/test-image.png"
+        assert draft.image_url is None
+        assert draft.content_format == "carousel"
+        assert draft.content_hash == result["content_hash"]
+        assert draft.revision_count == 1
+        assert len(draft.revisions) == 1
+        revision = draft.revisions[0]
+        assert revision.source == "generated"
+        assert revision.content_hash == result["content_hash"]
+        assert revision.caption == package.caption
+        assert revision.hashtags == package.hashtags
+        assert revision.image_path == "media/test-image.png"
+        assert revision.image_url is None
+
+    with factory() as session:
+        draft_again = session.scalar(
+            select(ContentDraft).where(ContentDraft.thread_id == thread_id)
+        )
+        assert draft_again is not None
+        assert draft_again.id == draft.id
+        assert draft_again.content_hash == result["content_hash"]
+
+    with factory() as session:
+        draft_to_delete = session.scalar(
+            select(ContentDraft).where(ContentDraft.thread_id == thread_id)
+        )
+        assert draft_to_delete is not None
+        session.delete(draft_to_delete)
+        session.commit()
+    with factory() as session:
+        remaining = session.scalar(
+            select(ContentDraft).where(ContentDraft.thread_id == thread_id)
+        )
+        assert remaining is None

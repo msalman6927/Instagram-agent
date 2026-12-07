@@ -32,6 +32,10 @@ from app.services.meta_auth import (
     get_meta_auth_service,
 )
 from app.services.storage import is_public_https_url
+from app.services.temporary_images import (
+    mark_draft_images_for_cleanup,
+    retain_current_image,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -611,6 +615,12 @@ class PublishingService:
                 published_at=utcnow(),
             )
         )
+        mark_draft_images_for_cleanup(
+            self.db,
+            draft.id,
+            delay_seconds=settings.temporary_image_published_grace_seconds,
+            reason="published",
+        )
         self.db.commit()
         return PublishOutcome(
             scheduled_post_id=scheduled_post.id,
@@ -654,6 +664,8 @@ class PublishingService:
                 error_message=error.public_message,
             )
         )
+        if scheduled_post.draft is not None:
+            retain_current_image(self.db, scheduled_post.draft)
         self.db.commit()
 
     @staticmethod
@@ -713,6 +725,7 @@ class PublishingService:
             idempotency_key=idempotency_key,
             max_attempts=settings.scheduler_max_attempts,
         )
+        retain_current_image(self.db, draft)
         self.db.add(scheduled_post)
         try:
             self.db.commit()
@@ -778,6 +791,7 @@ class PublishingService:
             idempotency_key=idempotency_key,
             max_attempts=settings.scheduler_max_attempts,
         )
+        retain_current_image(self.db, draft)
         self.db.add(scheduled_post)
         try:
             self.db.commit()

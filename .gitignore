@@ -45,6 +45,8 @@ tmp/
 *.db
 *.sqlite
 *.sqlite3
+media/
+audit_report.md
 
 # Editor and OS files
 .idea/
@@ -52,3 +54,4 @@ tmp/
 .DS_Store
 Thumbs.db
 desktop.ini
+*.lnk

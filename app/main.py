@@ -12,6 +12,7 @@ from app.api.routes import (
     database,
     drafts,
     health,
+    images,
     meta,
     publishing,
     research,
@@ -57,7 +58,7 @@ def create_app() -> FastAPI:
                         generation_service_factory=get_gemini_service,
                         image_service_factory=get_gemini_image_service,
                         storage_service_factory=get_storage_service,
-                        session_factory=get_session_factory,
+                        session_factory=get_session_factory(),
                     )
                     application.state.workflow_checkpoint_manager = (
                         checkpoint_manager
@@ -212,6 +213,7 @@ def create_app() -> FastAPI:
     application.include_router(health.router)
     application.include_router(database.router)
     application.include_router(drafts.router)
+    application.include_router(images.router)
     application.include_router(ai.router)
     application.include_router(research.router)
     application.include_router(workflows.router)

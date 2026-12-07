@@ -41,18 +41,40 @@ class Settings(BaseSettings):
     gemini_image_model: str = "gemini-2.5-flash-image"
     gemini_image_timeout_seconds: float = Field(default=90.0, gt=0, le=600)
 
+    openai_api_key: str | None = None
+    openai_image_model: str = "gpt-image-2.6-flare"
+    openai_image_quality: Literal["low", "medium", "high", "auto"] = "low"
+
     caption_max_length: int = Field(default=2200, ge=100, le=2200)
     hashtag_max_count: int = Field(default=30, ge=1, le=30)
 
-    storage_backend: Literal["local", "s3"] = "local"
+    storage_backend: Literal["postgres", "local", "s3"] = "postgres"
     storage_local_dir: str = "media"
     storage_public_base_url: str | None = None
+    public_base_url: str | None = None
     storage_s3_bucket: str | None = None
     storage_s3_region: str | None = None
     storage_s3_endpoint_url: str | None = None
     storage_s3_access_key_id: str | None = None
     storage_s3_secret_access_key: str | None = None
     storage_s3_prefix: str = "instagram"
+
+    temporary_image_published_grace_seconds: int = Field(
+        default=3600, ge=0, le=604800
+    )
+    temporary_image_rejected_grace_seconds: int = Field(
+        default=0, ge=0, le=604800
+    )
+    temporary_image_replaced_grace_seconds: int = Field(
+        default=0, ge=0, le=604800
+    )
+    temporary_image_draft_ttl_seconds: int = Field(
+        default=604800, ge=3600, le=2592000
+    )
+    temporary_image_orphan_ttl_seconds: int = Field(
+        default=86400, ge=3600, le=2592000
+    )
+    temporary_image_cleanup_batch_size: int = Field(default=20, ge=1, le=100)
 
     meta_app_id: str | None = None
     meta_app_secret: str | None = None
@@ -121,6 +143,11 @@ class Settings(BaseSettings):
     @property
     def meta_graph_base_url(self) -> str:
         return f"https://{self.meta_graph_host}/{self.meta_api_version}"
+
+    @property
+    def effective_public_base_url(self) -> str | None:
+        value = (self.public_base_url or self.storage_public_base_url or "").strip()
+        return value.rstrip("/") or None
 
 
 @lru_cache

@@ -31,6 +31,7 @@ def test_alembic_upgrade_and_downgrade(tmp_path, monkeypatch: pytest.MonkeyPatch
             "draft_revisions",
             "approval_events",
             "publishing_attempts",
+            "temporary_images",
         } <= tables
 
         scheduled_post_fks = inspector.get_foreign_keys("scheduled_posts")
@@ -79,6 +80,21 @@ def test_alembic_upgrade_and_downgrade(tmp_path, monkeypatch: pytest.MonkeyPatch
             "attempt_count",
             "max_attempts",
         } <= scheduled_columns
+
+        temporary_image_columns = {
+            column["name"]
+            for column in inspector.get_columns("temporary_images")
+        }
+        assert {
+            "draft_id",
+            "reference_id",
+            "path",
+            "token_hash",
+            "image_data",
+            "mime_type",
+            "status",
+            "cleanup_eligible_at",
+        } <= temporary_image_columns
     finally:
         engine.dispose()
 
@@ -90,6 +106,7 @@ def test_alembic_upgrade_and_downgrade(tmp_path, monkeypatch: pytest.MonkeyPatch
         assert "content_drafts" not in remaining_tables
         assert "scheduled_posts" not in remaining_tables
         assert "publishing_logs" not in remaining_tables
+        assert "temporary_images" not in remaining_tables
         assert "chat_messages" not in remaining_tables
     finally:
         engine.dispose()

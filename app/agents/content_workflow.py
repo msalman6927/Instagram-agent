@@ -220,7 +220,7 @@ class ContentWorkflowRuntime:
         try:
             return await self.graph.aget_state(config)
         except Exception as exc:
-            logger.error(
+            logger.exception(
                 "Workflow checkpoint read failed: %s",
                 type(exc).__name__,
             )

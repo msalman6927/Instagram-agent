@@ -17,7 +17,10 @@ from app.agents.content_workflow import (
 from app.schemas.content_plan import ContentPlan
 from app.schemas.research import ResearchResult
 from app.services.gemini import GeminiAPIError
-from app.services.tavily_research import TavilyAPIError
+from app.services.tavily_research import (
+    TavilyAccessDeniedError,
+    TavilyAPIError,
+)
 
 
 def valid_result() -> ResearchResult:
@@ -177,6 +180,22 @@ def test_tavily_failure_stops_workflow_before_planning() -> None:
     assert result["content_plan"] is None
     assert result["error_code"] == "tavily_error"
     assert result["error_message"] == "Tavily API request failed."
+    assert planning.received_prompts == []
+
+
+def test_tavily_access_denied_stops_workflow_before_planning() -> None:
+    research = StubResearchService(error=TavilyAccessDeniedError())
+    planning = StubPlanningService(plan=valid_plan())
+    runtime = make_runtime(research, planning)
+
+    result = run(runtime.start_workflow("A topic that is access denied"))
+
+    assert result["workflow_status"] == "research_failed"
+    assert result["current_step"] == "research_failed"
+    assert result["research_results"] == []
+    assert result["content_plan"] is None
+    assert result["error_code"] == "tavily_access_denied"
+    assert result["error_message"] == "Tavily API access was denied."
     assert planning.received_prompts == []
 
 

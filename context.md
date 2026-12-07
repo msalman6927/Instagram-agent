@@ -217,7 +217,54 @@ Storing real secrets in `.env` is expected (it is git-ignored); never commit it.
 
 ---
 
-## 10. Quick Commands
+## 10. Next Work / Roadmap (action plan)
+
+Work top-to-bottom; each block is independently verifiable.
+
+### Stage A — Local bring-up
+- [ ] Add `ADMIN_API_TOKEN` to `.env`
+- [ ] Confirm `DATABASE_URL` points to a reachable Neon database
+- [ ] Run `python -m scripts.check_database` (expect "Database connection successful.")
+- [ ] Run `alembic upgrade head`
+- [ ] Start backend: `uvicorn app.main:app --reload --loop app.core.event_loop:selector_loop_factory`
+- [ ] Open `http://127.0.0.1:8000/docs` and hit `GET /health`
+
+### Stage B — Content generation pipeline
+- [ ] `POST /api/workflows/content` with a test prompt
+- [ ] Verify response has `draft_id`, `image_url`, `content_hash`, `workflow_status: completed`
+- [ ] `GET /api/drafts/{draft_id}` to confirm `pending_approval`
+- [ ] Test resume flow via `GET /api/workflows/{thread_id}` / `POST .../resume`
+
+### Stage C — Approval, revision & scheduling
+- [ ] `POST /api/drafts/{draft_id}/approve` (with bearer token)
+- [ ] Edit draft and confirm approval is revoked
+- [ ] `POST /api/scheduled-posts` with a future `scheduled_at`
+- [ ] `GET /api/scheduled-posts` / `.../attempts` to inspect
+- [ ] `POST /api/scheduled-posts/{id}/cancel`
+
+### Stage D — Meta / live publishing
+- [ ] Set `META_APP_ID`, `META_APP_SECRET`, `META_REDIRECT_URI`, `META_TOKEN_ENCRYPTION_KEY`
+- [ ] Set `STORAGE_PUBLIC_BASE_URL` to a public HTTPS host (or configure S3 + install `boto3`)
+- [ ] `GET /api/meta/connect-url` and complete OAuth in a browser
+- [ ] `GET /api/meta/account` to confirm the connected IG business account
+- [ ] `POST /api/publish` with `confirm: true` → verify post appears on Instagram
+- [ ] Run worker: `python -m app.scheduler.worker --once`
+
+### Stage E — Production hardening
+- [ ] Run backend behind a real HTTPS host / reverse proxy
+- [ ] Run worker as a long-lived service (not `--once`)
+- [ ] Add Meta token refresh (currently manual re-connect)
+- [ ] Add monitoring/logging review for `uncertain` publishing rows
+
+### Optional / nice-to-have
+- [ ] Frontend / UI
+- [ ] Wire up `chat_messages` model into chat API routes + service
+- [ ] Git init + first commit (add `.git` safety check; `.gitignore` already present)
+- [ ] Add live Meta / Tavily tests when credentials available
+
+---
+
+## 11. Quick Commands
 
 ```powershell
 # Activate env
