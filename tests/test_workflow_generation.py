@@ -284,6 +284,7 @@ def test_full_workflow_is_unavailable_without_factories() -> None:
 def test_full_workflow_api_returns_pending_approval_draft(
     db_engine,
     client,
+    bypass_auth,
 ) -> None:
     runtime = make_runtime(
         db_engine,

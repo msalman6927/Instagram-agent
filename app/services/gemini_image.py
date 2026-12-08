@@ -10,13 +10,21 @@ import openai
 from openai import OpenAI
 
 from app.core.config import settings
+from app.services.image_utils import (
+    INSTAGRAM_JPEG_MIME_TYPE,
+    InstagramImageError,
+    ensure_instagram_jpeg,
+    looks_like_supported_image,
+)
 
 logger = logging.getLogger(__name__)
 
 OPENAI_IMAGE_ENDPOINT = "https://api.openai.com/v1/images/generations"
-INSTAGRAM_IMAGE_SIZE = "1024x1536"
-OPENAI_IMAGE_OUTPUT_FORMAT = "png"
-OPENAI_IMAGE_MIME_TYPE = "image/png"
+# Instagram content publishing accepts only JPEG images with an aspect ratio
+# between 4:5 and 1.91:1. The previous 1024x1536 (2:3) PNG was rejected by Meta.
+INSTAGRAM_IMAGE_SIZE = "1024x1024"
+OPENAI_IMAGE_OUTPUT_FORMAT = "jpeg"
+OPENAI_IMAGE_MIME_TYPE = INSTAGRAM_JPEG_MIME_TYPE
 PLACEHOLDER_API_KEYS = {
     "",
     "changeme",
@@ -105,10 +113,8 @@ def _is_insufficient_quota(exc: BaseException) -> bool:
     )
 
 
-def _is_valid_png(image_bytes: bytes) -> bool:
-    return len(image_bytes) >= 16 and image_bytes.startswith(
-        b"\x89PNG\r\n\x1a\n"
-    )
+def _is_valid_image(image_bytes: bytes) -> bool:
+    return looks_like_supported_image(image_bytes)
 
 
 def _decode_image(response: Any) -> bytes:
@@ -127,9 +133,14 @@ def _decode_image(response: Any) -> bytes:
             "OpenAI image response contains invalid base64 data."
         ) from exc
 
-    if not _is_valid_png(image_bytes):
-        raise ImageResponseError("OpenAI returned invalid PNG image data.")
-    return image_bytes
+    if not _is_valid_image(image_bytes):
+        raise ImageResponseError("OpenAI returned invalid image data.")
+    try:
+        return ensure_instagram_jpeg(image_bytes)
+    except InstagramImageError as exc:
+        raise ImageResponseError(
+            "OpenAI image could not be converted to an Instagram JPEG."
+        ) from exc
 
 
 class OpenAIImageService:

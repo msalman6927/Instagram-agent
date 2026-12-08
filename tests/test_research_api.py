@@ -17,6 +17,8 @@ from app.services.tavily_research import (
     get_tavily_research_service,
 )
 
+pytestmark = pytest.mark.usefixtures("bypass_auth")
+
 
 def valid_result() -> ResearchResult:
     return ResearchResult(

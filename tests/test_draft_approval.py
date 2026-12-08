@@ -184,7 +184,7 @@ def test_admin_endpoints_return_503_without_configuration(
     )
 
     assert response.status_code == 503
-    assert response.json() == {"detail": "Admin API token is not configured."}
+    assert response.json() == {"detail": "Authentication is not configured."}
 
 
 def test_approve_rejects_draft_without_image_or_caption(

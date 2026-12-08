@@ -9,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.agents.content_workflow import ContentWorkflowRuntime, WorkflowError
 from app.api.routes import (
     ai,
+    auth,
     database,
     drafts,
     health,
@@ -22,6 +23,8 @@ from app.core.config import settings
 from app.core.event_loop import configure_windows_event_loop
 from app.database.checkpoint import WorkflowCheckpointManager
 from app.database.session import DatabaseConfigurationError, get_session_factory
+from app.scheduler.worker import EmbeddedScheduler
+from app.services.auth_service import AuthError
 from app.services.draft_service import DraftDomainError
 from app.services.gemini import GeminiServiceError, get_gemini_service
 from app.services.gemini_image import ImageGenerationError, get_gemini_image_service
@@ -82,9 +85,37 @@ def create_app() -> FastAPI:
                     "Workflow checkpointing is enabled but DATABASE_URL is not set."
                 )
 
+        scheduler: EmbeddedScheduler | None = None
+        application.state.scheduler = None
+        if settings.scheduler_embedded_enabled:
+            if settings.database_url and settings.database_url.strip():
+                try:
+                    scheduler = EmbeddedScheduler()
+                    scheduler.start()
+                    application.state.scheduler = scheduler
+                except Exception as exc:
+                    logger.error(
+                        "Embedded scheduler startup failed: %s",
+                        type(exc).__name__,
+                    )
+                    scheduler = None
+            else:
+                logger.warning(
+                    "Embedded scheduler is enabled but DATABASE_URL is not set."
+                )
+
         try:
             yield
         finally:
+            if scheduler is not None:
+                try:
+                    scheduler.stop()
+                except Exception as exc:
+                    logger.error(
+                        "Embedded scheduler shutdown failed: %s",
+                        type(exc).__name__,
+                    )
+            application.state.scheduler = None
             application.state.workflow_runtime = None
             if checkpoint_manager is not None:
                 try:
@@ -200,6 +231,21 @@ def create_app() -> FastAPI:
             content={"detail": exc.public_message},
         )
 
+    @application.exception_handler(AuthError)
+    async def handle_auth_error(
+        request: Request, exc: AuthError
+    ) -> JSONResponse:
+        headers = (
+            {"WWW-Authenticate": "Bearer"}
+            if exc.http_status == 401
+            else None
+        )
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"detail": exc.public_message},
+            headers=headers,
+        )
+
     @application.exception_handler(PublishingError)
     async def handle_publishing_error(
         request: Request, exc: PublishingError
@@ -211,6 +257,7 @@ def create_app() -> FastAPI:
         )
 
     application.include_router(health.router)
+    application.include_router(auth.router)
     application.include_router(database.router)
     application.include_router(drafts.router)
     application.include_router(images.router)

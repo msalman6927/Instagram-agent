@@ -1,12 +1,18 @@
 from fastapi import APIRouter, Depends
 
+from app.core.security import require_auth
+
 from app.schemas.research import ResearchRequest, ResearchResponse
 from app.services.tavily_research import (
     TavilyResearchService,
     get_tavily_research_service,
 )
 
-router = APIRouter(prefix="/api/research", tags=["research"])
+router = APIRouter(
+    prefix="/api/research",
+    tags=["research"],
+    dependencies=[Depends(require_auth)],
+)
 
 
 @router.post(

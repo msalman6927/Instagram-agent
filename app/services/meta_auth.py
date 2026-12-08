@@ -7,7 +7,7 @@ import json
 import logging
 import secrets
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlencode
 
@@ -279,6 +279,24 @@ class MetaAuthService:
             },
         )
 
+    def exchange_long_lived_token(self, short_lived_token: str) -> dict[str, Any]:
+        """Exchange a short-lived user token (~1h) for a long-lived one (~60d).
+
+        Page access tokens derived from a long-lived user token do not expire,
+        which scheduled publishing depends on.
+        """
+        self._validate_config()
+        return self._request(
+            "GET",
+            "oauth/access_token",
+            params={
+                "grant_type": "fb_exchange_token",
+                "client_id": self.app_id,
+                "client_secret": self.app_secret,
+                "fb_exchange_token": short_lived_token,
+            },
+        )
+
     def fetch_instagram_account(self, user_token: str) -> dict[str, Any]:
         next_url: str | None = None
         seen_urls: set[str] = set()
@@ -341,17 +359,20 @@ class MetaAuthService:
         code: str,
     ) -> MetaAccount:
         token_payload = self.exchange_code(code)
-        user_token = token_payload.get("access_token")
-        if not user_token:
+        short_lived_token = token_payload.get("access_token")
+        if not short_lived_token:
             raise MetaAuthError("Meta did not return an access token.")
-        account_data = self.fetch_instagram_account(str(user_token))
 
-        expires_in = token_payload.get("expires_in")
+        long_lived_payload = self.exchange_long_lived_token(str(short_lived_token))
+        user_token = long_lived_payload.get("access_token")
+        if not user_token:
+            raise MetaAuthError("Meta did not return a long-lived access token.")
+
+        # Page tokens fetched with a long-lived user token never expire, so the
+        # stored page token has no expiry. token_expires_at tracks only a known
+        # page-token expiry, which Meta does not report here.
+        account_data = self.fetch_instagram_account(str(user_token))
         expires_at = None
-        if isinstance(expires_in, (int, float)) and expires_in > 0:
-            expires_at = datetime.now(timezone.utc) + timedelta(
-                seconds=int(expires_in)
-            )
 
         encrypted_token = self.cipher.encrypt(str(account_data["access_token"]))
         account = db.scalar(

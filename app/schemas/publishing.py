@@ -73,6 +73,25 @@ class PublishingAttemptRead(BaseModel):
     finished_at: datetime | None
 
 
+class ScheduledPostRetry(BaseModel):
+    scheduled_at: datetime | None = Field(
+        default=None,
+        description="Optional new timezone-aware time. Defaults to now.",
+    )
+
+
+class SchedulerStatus(BaseModel):
+    running: bool
+    embedded_enabled: bool
+    worker_id: str | None = None
+    poll_interval_seconds: float | None = None
+    started_at: datetime | None = None
+    last_cycle_at: datetime | None = None
+    cycles: int = 0
+    last_result: dict[str, Any] | None = None
+    last_error: str | None = None
+
+
 class PublishResult(BaseModel):
     scheduled_post_id: uuid.UUID
     publishing_status: str

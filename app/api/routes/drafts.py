@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.security import require_admin_token
+from app.core.security import require_admin_token, require_auth
 from app.database.models import ApprovalEvent, ContentDraft, DraftRevision
 from app.database.session import get_db
 from app.schemas.content_plan import ContentPlan
@@ -38,7 +38,11 @@ from app.services.temporary_images import (
 )
 from app.core.config import settings
 
-router = APIRouter(prefix="/api/drafts", tags=["drafts"])
+router = APIRouter(
+    prefix="/api/drafts",
+    tags=["drafts"],
+    dependencies=[Depends(require_auth)],
+)
 
 
 def _get_draft_or_404(db: Session, draft_id: uuid.UUID) -> ContentDraft:

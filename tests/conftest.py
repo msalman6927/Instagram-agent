@@ -16,6 +16,19 @@ from app.main import app
 @pytest.fixture(autouse=True)
 def disable_workflow_checkpointing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "workflow_checkpoint_enabled", False)
+    monkeypatch.setattr(settings, "scheduler_embedded_enabled", False)
+
+
+@pytest.fixture()
+def bypass_auth() -> Generator[None, None, None]:
+    """For tests of endpoint behavior, not authentication (see test_auth.py)."""
+    from app.core.security import Principal, require_auth
+
+    app.dependency_overrides[require_auth] = lambda: Principal(kind="admin_token")
+    try:
+        yield
+    finally:
+        app.dependency_overrides.pop(require_auth, None)
 
 
 @pytest.fixture()

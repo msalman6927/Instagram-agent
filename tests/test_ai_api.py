@@ -15,6 +15,8 @@ from app.services.gemini import (
     get_gemini_service,
 )
 
+pytestmark = pytest.mark.usefixtures("bypass_auth")
+
 
 def valid_plan() -> ContentPlan:
     return ContentPlan(

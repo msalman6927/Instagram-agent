@@ -3,9 +3,10 @@ from __future__ import annotations
 import uuid
 from collections.abc import Generator
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.security import require_admin_token
 from app.database.models import ScheduledPost
 from app.database.session import get_db
@@ -15,6 +16,8 @@ from app.schemas.publishing import (
     PublishingAttemptRead,
     ScheduledPostCreate,
     ScheduledPostRead,
+    ScheduledPostRetry,
+    SchedulerStatus,
 )
 from app.services.instagram_publisher import (
     PublishingService,
@@ -103,6 +106,46 @@ def cancel_scheduled_post(
     service: PublishingService = Depends(get_publishing_service),
 ) -> ScheduledPost:
     return service.cancel_scheduled_post(scheduled_post_id, reason)
+
+
+@router.post(
+    "/api/scheduled-posts/{scheduled_post_id}/retry",
+    response_model=ScheduledPostRead,
+    dependencies=[Depends(require_admin_token)],
+    summary="Re-queue a failed or uncertain post for publishing",
+    description=(
+        "Only retry an 'uncertain' post after confirming on Instagram that it "
+        "was not published, otherwise it may be posted twice."
+    ),
+)
+def retry_scheduled_post(
+    scheduled_post_id: uuid.UUID,
+    payload: ScheduledPostRetry | None = None,
+    service: PublishingService = Depends(get_publishing_service),
+) -> ScheduledPost:
+    return service.retry_scheduled_post(
+        scheduled_post_id,
+        payload.scheduled_at if payload else None,
+    )
+
+
+@router.get(
+    "/api/scheduler/status",
+    response_model=SchedulerStatus,
+    dependencies=[Depends(require_admin_token)],
+    summary="Inspect the embedded publishing scheduler",
+)
+def scheduler_status(request: Request) -> SchedulerStatus:
+    scheduler = getattr(request.app.state, "scheduler", None)
+    if scheduler is None:
+        return SchedulerStatus(
+            running=False,
+            embedded_enabled=settings.scheduler_embedded_enabled,
+        )
+    return SchedulerStatus(
+        embedded_enabled=settings.scheduler_embedded_enabled,
+        **scheduler.status(),
+    )
 
 
 @router.post(

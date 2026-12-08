@@ -1,6 +1,9 @@
+import pytest
 import uuid
 
 from fastapi.testclient import TestClient
+
+pytestmark = pytest.mark.usefixtures("bypass_auth")
 
 
 def test_create_draft_returns_created_draft(client: TestClient) -> None:

@@ -38,6 +38,14 @@ class Settings(BaseSettings):
 
     admin_api_token: str | None = None
 
+    # JWT user authentication (signup/login). JWT_SECRET_KEY must be a long
+    # random value (at least 32 characters).
+    jwt_secret_key: str | None = None
+    jwt_algorithm: Literal["HS256", "HS384", "HS512"] = "HS256"
+    jwt_access_token_expire_minutes: int = Field(default=60, ge=5, le=1440)
+    jwt_refresh_token_expire_days: int = Field(default=7, ge=1, le=90)
+    auth_signup_enabled: bool = True
+
     gemini_image_model: str = "gemini-2.5-flash-image"
     gemini_image_timeout_seconds: float = Field(default=90.0, gt=0, le=600)
 
@@ -90,6 +98,9 @@ class Settings(BaseSettings):
     meta_publish_poll_interval_seconds: float = Field(default=2.0, gt=0, le=30)
     meta_publish_poll_attempts: int = Field(default=15, ge=1, le=60)
 
+    # Run the publishing worker inside the FastAPI process. Set to false if
+    # the worker runs as a separate process (python -m app.scheduler.worker).
+    scheduler_embedded_enabled: bool = True
     scheduler_poll_interval_seconds: float = Field(default=30.0, gt=0)
     scheduler_lease_seconds: int = Field(default=300, ge=30, le=3600)
     scheduler_max_attempts: int = Field(default=3, ge=1, le=10)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import threading
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -182,6 +183,111 @@ def process_due_posts(
         "images_retained": cleanup_result.retained,
         "image_cleanup_failed": cleanup_result.failed,
     }
+
+
+class EmbeddedScheduler:
+    """Runs the publishing worker loop in a daemon thread inside the API.
+
+    Multiple app instances (or a separate worker process) are safe together:
+    rows are claimed with leases and ``FOR UPDATE SKIP LOCKED`` on PostgreSQL.
+    """
+
+    def __init__(
+        self,
+        *,
+        poll_interval_seconds: float | None = None,
+        cycle: Callable[[], dict[str, Any]] | None = None,
+    ) -> None:
+        self.poll_interval_seconds = (
+            settings.scheduler_poll_interval_seconds
+            if poll_interval_seconds is None
+            else poll_interval_seconds
+        )
+        self._cycle = cycle
+        self._worker_id = f"embedded-{uuid4()}"
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self.started_at: datetime | None = None
+        self.last_cycle_at: datetime | None = None
+        self.last_result: dict[str, Any] | None = None
+        self.last_error: str | None = None
+        self.cycles = 0
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> None:
+        if self.is_running:
+            return
+        self._stop_event.clear()
+        self.started_at = datetime.now(timezone.utc)
+        self._thread = threading.Thread(
+            target=self._run,
+            name="instagram-scheduler",
+            daemon=True,
+        )
+        self._thread.start()
+        logger.info(
+            "Embedded scheduler started (interval=%ss).",
+            self.poll_interval_seconds,
+        )
+
+    def stop(self, timeout: float = 10.0) -> None:
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=timeout)
+        self._thread = None
+        logger.info("Embedded scheduler stopped.")
+
+    def _run_cycle(self) -> dict[str, Any]:
+        if self._cycle is not None:
+            return self._cycle()
+        return process_due_posts(worker_id=self._worker_id)
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                result = self._run_cycle()
+            except Exception as exc:
+                logger.error(
+                    "Embedded scheduler cycle failed: %s",
+                    type(exc).__name__,
+                )
+                with self._lock:
+                    self.last_error = type(exc).__name__
+            else:
+                with self._lock:
+                    self.last_result = result
+                    self.last_error = None
+                if result.get("claimed"):
+                    logger.info(
+                        "Scheduler cycle claimed=%s published=%s failed=%s "
+                        "uncertain=%s",
+                        len(result["claimed"]),
+                        len(result.get("published", [])),
+                        len(result.get("failed", [])),
+                        len(result.get("uncertain", [])),
+                    )
+            with self._lock:
+                self.cycles += 1
+                self.last_cycle_at = datetime.now(timezone.utc)
+            self._stop_event.wait(self.poll_interval_seconds)
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "running": self.is_running,
+                "worker_id": self._worker_id,
+                "poll_interval_seconds": self.poll_interval_seconds,
+                "started_at": self.started_at,
+                "last_cycle_at": self.last_cycle_at,
+                "cycles": self.cycles,
+                "last_result": self.last_result,
+                "last_error": self.last_error,
+            }
 
 
 def run_worker(

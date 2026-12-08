@@ -32,6 +32,7 @@ def test_alembic_upgrade_and_downgrade(tmp_path, monkeypatch: pytest.MonkeyPatch
             "approval_events",
             "publishing_attempts",
             "temporary_images",
+            "users",
         } <= tables
 
         scheduled_post_fks = inspector.get_foreign_keys("scheduled_posts")
@@ -108,5 +109,6 @@ def test_alembic_upgrade_and_downgrade(tmp_path, monkeypatch: pytest.MonkeyPatch
         assert "publishing_logs" not in remaining_tables
         assert "temporary_images" not in remaining_tables
         assert "chat_messages" not in remaining_tables
+        assert "users" not in remaining_tables
     finally:
         engine.dispose()

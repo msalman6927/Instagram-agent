@@ -16,6 +16,8 @@ from app.schemas.research import ResearchResult
 from app.services.gemini import GeminiRateLimitError
 from app.services.tavily_research import TavilyNotConfiguredError
 
+pytestmark = pytest.mark.usefixtures("bypass_auth")
+
 
 def valid_result() -> ResearchResult:
     return ResearchResult(

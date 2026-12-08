@@ -614,3 +614,142 @@ def test_worker_survives_publishing_service_factory_failure(
     assert result["claimed"] == [str(scheduled_post_id)]
     assert result["failed"] == [str(scheduled_post_id)]
     assert result["published"] == []
+
+
+def test_token_error_during_publish_marks_post_failed_not_stuck(
+    db_session: Session,
+) -> None:
+    make_account(db_session)
+    draft = make_approved_draft(db_session)
+    publisher = StubPublisher(
+        error=PublishingConfigurationError(
+            "The stored Instagram access token is invalid or expired."
+        )
+    )
+    service = make_service(db_session, publisher)
+
+    with pytest.raises(PublishingConfigurationError):
+        service.publish_now(draft.id)
+
+    scheduled_post = db_session.scalar(select(ScheduledPost))
+    assert scheduled_post is not None
+    assert scheduled_post.publishing_status == "failed"
+    assert scheduled_post.lease_owner is None
+    assert scheduled_post.lease_expires_at is None
+    assert "invalid or expired" in (scheduled_post.last_error or "")
+    attempt = db_session.scalar(select(PublishingAttempt))
+    assert attempt is not None
+    assert attempt.status == "failed"
+    assert attempt.finished_at is not None
+
+
+def test_permanent_error_keeps_meta_reason_in_last_error(
+    db_session: Session,
+) -> None:
+    make_account(db_session)
+    draft = make_approved_draft(db_session)
+    publisher = StubPublisher(
+        error=PublishingPermanentError("The aspect ratio is not supported.")
+    )
+
+    with pytest.raises(PublishingPermanentError):
+        make_service(db_session, publisher).publish_now(draft.id)
+
+    scheduled_post = db_session.scalar(select(ScheduledPost))
+    assert scheduled_post.publishing_status == "failed"
+    assert "Instagram rejected the publishing request." in scheduled_post.last_error
+    assert "aspect ratio is not supported" in scheduled_post.last_error
+    attempt = db_session.scalar(select(PublishingAttempt))
+    assert "aspect ratio is not supported" in attempt.error_message
+
+
+def test_publish_now_requires_connected_account(db_session: Session) -> None:
+    draft = make_approved_draft(db_session)
+    publisher = StubPublisher()
+
+    with pytest.raises(PublishingConfigurationError):
+        make_service(db_session, publisher).publish_now(draft.id)
+
+    assert db_session.scalar(select(ScheduledPost)) is None
+    assert publisher.create_calls == 0
+
+
+def test_schedule_requires_public_https_image(db_session: Session) -> None:
+    make_account(db_session)
+    draft = make_approved_draft(
+        db_session,
+        image_url="http://localhost:8000/api/images/token",
+    )
+
+    with pytest.raises(PublishingValidationError):
+        make_service(db_session, StubPublisher()).create_scheduled_post(
+            draft.id,
+            datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+
+
+def test_worker_marks_post_failed_when_no_account_is_connected(
+    db_engine, db_session: Session
+) -> None:
+    draft = make_approved_draft(db_session)
+    publisher = StubPublisher()
+    service = make_service(db_session, publisher)
+    scheduled_post = service.create_scheduled_post(
+        draft.id,
+        datetime.now(timezone.utc) + timedelta(minutes=1),
+    )
+    scheduled_post.scheduled_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    db_session.commit()
+    factory = sessionmaker(bind=db_engine, autoflush=False, expire_on_commit=False)
+
+    result = process_due_posts(
+        factory,
+        publishing_service_factory=lambda db: make_service(db, publisher),
+        cleanup_images=False,
+    )
+
+    assert result["failed"] == [str(scheduled_post.id)]
+    db_session.expire_all()
+    refreshed = db_session.get(ScheduledPost, scheduled_post.id)
+    assert refreshed.publishing_status == "failed"
+    assert "No Instagram account is connected" in refreshed.last_error
+
+    # The worker must not keep re-claiming the failed post every cycle.
+    again = process_due_posts(
+        factory,
+        publishing_service_factory=lambda db: make_service(db, publisher),
+        cleanup_images=False,
+    )
+    assert again["claimed"] == []
+
+
+def test_failed_post_can_be_retried_and_published(db_session: Session) -> None:
+    make_account(db_session)
+    draft = make_approved_draft(db_session)
+    publisher = StubPublisher(error=PublishingPermanentError("boom"), fail_times=1)
+    service = make_service(db_session, publisher)
+
+    with pytest.raises(PublishingPermanentError):
+        service.publish_now(draft.id)
+    scheduled_post = db_session.scalar(select(ScheduledPost))
+    assert scheduled_post.publishing_status == "failed"
+
+    retried = service.retry_scheduled_post(scheduled_post.id)
+    assert retried.publishing_status == "scheduled"
+    assert retried.last_error is None
+    assert retried.max_attempts > retried.attempt_count
+
+    outcome = service.publish_scheduled_post(retried.id)
+    assert outcome.publishing_status == "published"
+    attempts = service.list_attempts(retried.id)
+    assert [a.attempt_number for a in attempts] == [1, 2]
+
+
+def test_retry_rejects_published_post(db_session: Session) -> None:
+    make_account(db_session)
+    draft = make_approved_draft(db_session)
+    service = make_service(db_session, StubPublisher())
+    outcome = service.publish_now(draft.id)
+
+    with pytest.raises(PublishingStateError):
+        service.retry_scheduled_post(outcome.scheduled_post_id)

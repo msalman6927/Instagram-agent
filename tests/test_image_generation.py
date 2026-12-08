@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from io import BytesIO
 from types import SimpleNamespace
 
 import openai
 import pytest
+from PIL import Image
 
 from app.agents.generation_nodes import make_image_generation_node
 from app.schemas.generation import ContentPackage
@@ -26,8 +28,22 @@ from app.services.storage import (
     is_public_https_url,
 )
 
-PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"test-png-payload-1234567890"
-ALT_PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"alternate-png-payload-0987654321"
+def _make_image(size, fmt: str, color=(30, 120, 200)) -> bytes:
+    buffer = BytesIO()
+    mode = "RGBA" if fmt == "PNG" else "RGB"
+    Image.new(mode, size, color).save(buffer, format=fmt)
+    return buffer.getvalue()
+
+
+def _decode(image_bytes: bytes) -> Image.Image:
+    image = Image.open(BytesIO(image_bytes))
+    image.load()
+    return image
+
+
+PNG_BYTES = _make_image((64, 64), "PNG")
+ALT_PNG_BYTES = _make_image((64, 64), "PNG", color=(200, 50, 50))
+JPEG_BYTES = _make_image((64, 64), "JPEG")
 
 
 class FakeImages:
@@ -90,17 +106,18 @@ def test_generate_image_returns_decoded_bytes_and_request_options() -> None:
 
     image = service.generate_image("A bright library scene.")
 
-    assert image.image_bytes == PNG_BYTES
-    assert image.mime_type == "image/png"
+    assert image.image_bytes.startswith(b"\xff\xd8\xff")
+    assert _decode(image.image_bytes).format == "JPEG"
+    assert image.mime_type == "image/jpeg"
     assert image.prompt == "A bright library scene."
     assert image.model == "gpt-image-2.6-flare"
     assert client.images.calls[0] == {
         "model": "gpt-image-2.6-flare",
         "prompt": "A bright library scene.",
         "n": 1,
-        "size": "1024x1536",
+        "size": "1024x1024",
         "quality": "low",
-        "output_format": "png",
+        "output_format": "jpeg",
     }
 
 
@@ -110,7 +127,9 @@ def test_generate_image_decodes_base64_payload() -> None:
 
     image = service.generate_image("A scene.")
 
-    assert image.image_bytes == ALT_PNG_BYTES
+    decoded = _decode(image.image_bytes)
+    assert decoded.format == "JPEG"
+    assert decoded.size == (64, 64)
 
 
 def test_generate_image_requires_configured_api_key() -> None:
@@ -259,8 +278,8 @@ def test_openai_image_passes_into_existing_local_storage(tmp_path) -> None:
     assert stored.public_url.startswith(
         "https://cdn.example.com/media/draft-id/"
     )
-    assert stored.public_url.endswith(".png")
-    assert (tmp_path / stored.path).read_bytes() == PNG_BYTES
+    assert stored.public_url.endswith(".jpg")
+    assert (tmp_path / stored.path).read_bytes() == image.image_bytes
 
 
 def test_image_generation_node_uses_openai_and_existing_storage(tmp_path) -> None:
@@ -301,7 +320,8 @@ def test_image_generation_node_uses_openai_and_existing_storage(tmp_path) -> Non
     assert result["image_url"].startswith(
         "https://cdn.example.com/media/thread-1/"
     )
-    assert (tmp_path / result["image_path"]).read_bytes() == PNG_BYTES
+    assert result["image_mime_type"] == "image/jpeg"
+    assert _decode((tmp_path / result["image_path"]).read_bytes()).format == "JPEG"
 
 
 def test_local_storage_writes_file_and_builds_public_url(tmp_path) -> None:
@@ -357,3 +377,42 @@ def test_is_public_https_url() -> None:
     assert not is_public_https_url("http://cdn.example.com/image.png")
     assert not is_public_https_url("file:///tmp/image.png")
     assert not is_public_https_url(None)
+
+
+def test_generate_image_accepts_jpeg_payload() -> None:
+    client = FakeOpenAIClient(result=image_result(JPEG_BYTES))
+    service = OpenAIImageService(api_key="test-key", client=client)
+
+    image = service.generate_image("A scene.")
+
+    assert _decode(image.image_bytes).format == "JPEG"
+
+
+def test_generate_image_rejects_undecodable_payload() -> None:
+    bogus = b"\x89PNG\r\n\x1a\n" + b"not-a-real-png-payload"
+    client = FakeOpenAIClient(result=image_result(bogus))
+    service = OpenAIImageService(api_key="test-key", client=client)
+
+    with pytest.raises(ImageResponseError):
+        service.generate_image("A scene.")
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [
+        ((1024, 1536), (1024, 1280)),  # 2:3 portrait -> cropped to 4:5
+        ((2000, 500), (955, 500)),  # 4:1 landscape -> cropped to 1.91:1
+        ((1024, 1024), (1024, 1024)),  # square is already valid
+    ],
+)
+def test_ensure_instagram_jpeg_crops_to_supported_aspect_ratio(
+    size, expected
+) -> None:
+    from app.services.image_utils import ensure_instagram_jpeg
+
+    result = _decode(ensure_instagram_jpeg(_make_image(size, "PNG")))
+
+    assert result.format == "JPEG"
+    assert result.mode == "RGB"
+    assert result.size == expected
+    assert 0.8 <= result.width / result.height <= 1.91

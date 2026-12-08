@@ -163,3 +163,67 @@ def test_meta_error_response_raises_generic_error(db_session: Session) -> None:
 
     with pytest.raises(MetaAuthError):
         service.connect(db_session, "bad-code")
+
+
+def test_connect_exchanges_for_long_lived_token(db_session: Session) -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/oauth/access_token"):
+            params = request.url.params
+            if params.get("grant_type") == "fb_exchange_token":
+                calls.append("long_lived")
+                assert params["fb_exchange_token"] == "short-token"
+                assert params["client_secret"] == "app-secret"
+                return httpx.Response(
+                    200,
+                    json={"access_token": "long-token", "expires_in": 5183944},
+                )
+            calls.append("code")
+            assert params["code"] == "oauth-code"
+            return httpx.Response(
+                200,
+                json={"access_token": "short-token", "expires_in": 3600},
+            )
+        if request.url.path.endswith("/me/accounts"):
+            calls.append("accounts")
+            assert request.url.params["access_token"] == "long-token"
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "page-1",
+                            "access_token": "never-expiring-page-token",
+                            "instagram_business_account": {
+                                "id": "17890000000000001",
+                                "username": "example_account",
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    service = make_service(handler)
+
+    account = service.connect(db_session, "oauth-code")
+
+    assert calls == ["code", "long_lived", "accounts"]
+    assert service.get_access_token(account) == "never-expiring-page-token"
+    assert account.token_expires_at is None
+
+
+def test_connect_fails_when_long_lived_exchange_fails(db_session: Session) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("grant_type") == "fb_exchange_token":
+            return httpx.Response(
+                400,
+                json={"error": {"message": "Invalid token", "code": 190}},
+            )
+        return httpx.Response(200, json={"access_token": "short-token"})
+
+    service = make_service(handler)
+
+    with pytest.raises(MetaAuthError):
+        service.connect(db_session, "oauth-code")

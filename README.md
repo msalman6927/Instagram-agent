@@ -51,7 +51,7 @@ instagram_ai_agent/
 |   |   |-- checkpoint.py        # LangGraph PostgreSQL checkpointer manager
 |   |   `-- session.py
 |   `-- scheduler/
-|       `-- worker.py            # Standalone PostgreSQL-backed publishing worker
+|       `-- worker.py            # Publishing worker (embedded in FastAPI or standalone)
 |-- alembic/versions/            # Initial and Phase 6-9 migrations
 |-- scripts/check_database.py
 |-- tests/
@@ -95,6 +95,34 @@ ADMIN_API_TOKEN=replace_with_a_long_random_token
 - Neon hosts receive `sslmode=require` automatically when no SSL mode is set.
 - `ADMIN_API_TOKEN` protects every write, approval, regeneration, scheduling, publishing and Meta-account endpoint. Send it as `Authorization: Bearer <token>`.
 - If `ADMIN_API_TOKEN` is missing, protected endpoints return HTTP 503. A missing or wrong token returns HTTP 401.
+
+### User accounts (JWT signup / login)
+
+```dotenv
+JWT_SECRET_KEY=generate_a_random_value_of_at_least_32_characters
+JWT_ACCESS_TOKEN_EXPIRE_MINUTES=60
+JWT_REFRESH_TOKEN_EXPIRE_DAYS=7
+AUTH_SIGNUP_ENABLED=true
+```
+
+Generate a secret with `python -c "import secrets; print(secrets.token_urlsafe(48))"` and run `alembic upgrade head` to create the `users` table.
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/auth/signup` | Create an account with any email + password (8-72 chars, a letter and a number). Returns tokens. |
+| `POST /api/auth/login` | Email + password, returns `access_token` and `refresh_token`. |
+| `POST /api/auth/refresh` | Exchange a refresh token for new tokens. |
+| `GET /api/auth/me` | The signed-in user. |
+
+```powershell
+$login = Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/auth/login `
+  -ContentType "application/json" -Body '{"email":"owner@example.com","password":"MyPassw0rd"}'
+$headers = @{ Authorization = "Bearer $($login.access_token)" }
+```
+
+In Swagger (`/docs`), click **Authorize** and paste the `access_token`.
+
+Every API endpoint requires `Authorization: Bearer <token>` except `/health`, `/api/database/health`, `/api/auth/signup|login|refresh`, the Meta OAuth callback and `/api/images/{token}` (Meta must reach those two without a login). The token can be a user's access token or `ADMIN_API_TOKEN` (kept for scripts and automation). Passwords are hashed with bcrypt; tokens are signed HS256 JWTs. Set `AUTH_SIGNUP_ENABLED=false` once your accounts exist to stop new signups. All signed-in users share the one connected Instagram account.
 
 ### Gemini text and image generation
 
@@ -199,6 +227,7 @@ The OAuth callback uses a signed, expiring state value. Stored Meta access token
 ### Scheduler worker
 
 ```dotenv
+SCHEDULER_EMBEDDED_ENABLED=true
 SCHEDULER_POLL_INTERVAL_SECONDS=30
 SCHEDULER_LEASE_SECONDS=300
 SCHEDULER_MAX_ATTEMPTS=3
@@ -224,11 +253,21 @@ The explicit `--loop` factory is required on Windows because psycopg's async mod
 
 ## Run the publishing worker
 
-The worker is a separate process and does not run inside FastAPI:
+By default the worker runs **inside the FastAPI process** as a background thread (`SCHEDULER_EMBEDDED_ENABLED=true`), so scheduled posts are published wherever uvicorn runs: locally or on Azure App Service. Check it with:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/api/scheduler/status -Headers $headers
+```
+
+On Azure App Service, enable **Configuration → General settings → Always On**, otherwise the app idles and the embedded scheduler stops polling.
+
+To run the worker as a separate process instead, set `SCHEDULER_EMBEDDED_ENABLED=false` and start:
 
 ```powershell
 python -m app.scheduler.worker
 ```
+
+Running both at once is safe (rows are claimed with leases and `FOR UPDATE SKIP LOCKED`).
 
 Process one batch and exit:
 
@@ -321,7 +360,9 @@ Invoke-RestMethod -Method Post `
 Invoke-RestMethod http://127.0.0.1:8000/api/meta/connect-url -Headers $headers
 ```
 
-Open the returned `authorization_url` in a browser. The callback is `GET /api/meta/callback`; it validates the signed state, exchanges the code, finds the first Instagram business account linked to a page, encrypts the page token and stores the account.
+Open the returned `authorization_url` in a browser. The callback is `GET /api/meta/callback`; it validates the signed state, exchanges the code, upgrades it to a **long-lived** user token, finds the first Instagram business account linked to a page, encrypts the (non-expiring) page token and stores the account.
+
+> Accounts connected before this change hold a short-lived token (about 1 hour) and must be reconnected once, otherwise scheduled posts fail with Meta error 190.
 
 2. Inspect or disconnect (admin):
 
@@ -335,6 +376,36 @@ Repository tests use mocked HTTP transports and do not perform real OAuth.
 ## Scheduling and publishing endpoints
 
 All endpoints below require the admin token.
+
+### Prompt to Instagram in one call (auto-post)
+
+```powershell
+# Publish immediately
+Invoke-RestMethod -Method Post `
+  -Uri http://127.0.0.1:8000/api/workflows/auto-post `
+  -Headers $headers `
+  -ContentType "application/json" `
+  -Body '{"prompt":"Create an Instagram post about 5 AI tools for students.","confirm":true}'
+
+# Or schedule it
+Invoke-RestMethod -Method Post `
+  -Uri http://127.0.0.1:8000/api/workflows/auto-post `
+  -Headers $headers `
+  -ContentType "application/json" `
+  -Body '{"prompt":"...","confirm":true,"scheduled_at":"2026-12-09T15:00:00+05:00"}'
+```
+
+Runs the full workflow, **auto-approves** the generated draft (recorded as an approval event with actor `auto-post`), then publishes now or schedules it. If publishing fails, the response still includes `draft_id` and a specific `error_message`.
+
+Images are generated as **JPEG** and cropped to an Instagram-supported aspect ratio (4:5 to 1.91:1), because the Graph API rejects PNG and 2:3 images. `PUBLIC_BASE_URL` must be a public HTTPS origin Meta can fetch from (for local testing use a tunnel such as ngrok or cloudflared).
+
+### Retry a failed post
+
+```powershell
+Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/scheduled-posts/<id>/retry -Headers $headers
+```
+
+Re-queues a `failed` or `uncertain` post (optionally with a new `scheduled_at` in the JSON body). Retry an `uncertain` post only after confirming on Instagram that it was not published.
 
 ### Schedule an approved draft
 
@@ -422,6 +493,6 @@ All primary keys are UUIDs. Timestamps are UTC-aware in PostgreSQL. Foreign keys
 
 ## Scope and limitations
 
-Implemented: Phases 1 through 9, including full content/image generation, approval-bound revisions, Meta OAuth, idempotent Instagram publishing and a separate PostgreSQL scheduling worker.
+Implemented: Phases 1 through 9, including full content/image generation, approval-bound revisions, Meta OAuth, idempotent Instagram publishing, a one-shot prompt-to-post endpoint and a PostgreSQL scheduling worker that runs embedded in FastAPI or standalone.
 
 Not implemented: frontend, Redis, Celery, RabbitMQ/Kafka, ChromaDB/RAG, OpenAI, MCP, LangSmith, automatic Meta token refresh, multi-tenant admin accounts, media hosting/CDN provisioning and live publishing tests. Instagram username/password automation is intentionally unsupported; publishing uses the official Meta Graph API. Real publishing requires valid Meta credentials, an Instagram business account, an HTTPS image host and a public callback URL.

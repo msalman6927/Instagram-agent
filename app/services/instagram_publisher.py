@@ -329,6 +329,20 @@ def _as_utc(value: datetime | None) -> datetime | None:
     return value.astimezone(timezone.utc)
 
 
+ERROR_DETAIL_MAX_LENGTH = 1000
+
+
+def _error_detail(error: PublishingError) -> str:
+    """Public message plus Meta's specific reason, when one is available."""
+    public = error.public_message
+    specific = str(error).strip()
+    if specific and specific != public:
+        detail = f"{public} {specific}"
+    else:
+        detail = public
+    return detail[:ERROR_DETAIL_MAX_LENGTH]
+
+
 def build_full_caption(draft: ContentDraft) -> str:
     caption = (draft.caption or "").strip()
     hashtags = " ".join(draft.hashtags or [])
@@ -491,7 +505,12 @@ class PublishingService:
             scheduled_post.lease_expires_at = None
             self.db.commit()
             raise configuration_error from exc
-        except PublishingError:
+        except PublishingError as exc:
+            # e.g. no Instagram account connected. Without marking the post
+            # failed, the worker would re-claim it every cycle forever.
+            scheduled_post.publishing_status = "failed"
+            scheduled_post.last_error = _error_detail(exc)
+            scheduled_post.completed_at = utcnow()
             scheduled_post.lease_owner = None
             scheduled_post.lease_expires_at = None
             self.db.commit()
@@ -580,7 +599,17 @@ class PublishingService:
                 retryable=False,
             )
             raise
-        except PublishingError:
+        except PublishingError as exc:
+            # Configuration errors (e.g. expired/invalid token, code 190) used
+            # to be re-raised without updating state, leaving the post stuck in
+            # "publishing" until the lease expired and it became "uncertain".
+            self._mark_attempt_failed(
+                scheduled_post,
+                attempt,
+                exc,
+                status="failed",
+                retryable=False,
+            )
             raise
         except Exception as exc:
             logger.error(
@@ -639,13 +668,14 @@ class PublishingService:
         retryable: bool,
     ) -> None:
         now = utcnow()
+        detail = _error_detail(error)
         attempt.status = status
         attempt.error_code = type(error).__name__
-        attempt.error_message = error.public_message
+        attempt.error_message = detail
         attempt.finished_at = now
         scheduled_post.lease_owner = None
         scheduled_post.lease_expires_at = None
-        scheduled_post.last_error = error.public_message
+        scheduled_post.last_error = detail
         if status == "uncertain" or not retryable:
             scheduled_post.publishing_status = (
                 "uncertain" if status == "uncertain" else "failed"
@@ -661,7 +691,7 @@ class PublishingService:
                 scheduled_post_id=scheduled_post.id,
                 attempt_id=attempt.id,
                 status=status,
-                error_message=error.public_message,
+                error_message=detail,
             )
         )
         if scheduled_post.draft is not None:
@@ -691,6 +721,7 @@ class PublishingService:
                 "Draft must be approved before it can be scheduled."
             )
         validate_caption_length(draft)
+        self._require_public_image(draft)
         if scheduled_at.tzinfo is None or scheduled_at.utcoffset() is None:
             raise PublishingValidationError(
                 "scheduled_at must be timezone-aware."
@@ -750,11 +781,9 @@ class PublishingService:
             raise PublishingApprovalError(
                 "Draft must be approved before it can be published."
             )
-        if not is_public_https_url(draft.image_url):
-            raise PublishingValidationError(
-                "Draft image URL must be a public HTTPS URL before publishing."
-            )
+        self._require_public_image(draft)
         validate_caption_length(draft)
+        self._require_connected_account()
 
         idempotency_key = build_idempotency_key(draft)
         existing = self.db.scalar(
@@ -813,6 +842,74 @@ class PublishingService:
             ignore_schedule_time=True,
             worker_id=worker_id,
         )
+
+    @staticmethod
+    def _require_public_image(draft: ContentDraft) -> None:
+        if not is_public_https_url(draft.image_url):
+            raise PublishingValidationError(
+                "Draft image URL must be a public HTTPS URL before publishing. "
+                "Set PUBLIC_BASE_URL to an HTTPS origin Meta can reach and "
+                "regenerate the image."
+            )
+
+    def _require_connected_account(self) -> None:
+        account = self.db.scalar(select(MetaAccount.id).limit(1))
+        if account is None:
+            raise PublishingConfigurationError(
+                "No Instagram account is connected. "
+                "Connect one via GET /api/meta/connect-url."
+            )
+
+    def retry_scheduled_post(
+        self,
+        scheduled_post_id: UUID,
+        scheduled_at: datetime | None = None,
+    ) -> ScheduledPost:
+        """Re-queue a failed or uncertain post for the worker.
+
+        Only retry an "uncertain" post after confirming on Instagram that it
+        was not actually published, otherwise it may be posted twice.
+        """
+        scheduled_post = self._get_scheduled_post(
+            scheduled_post_id,
+            for_update=True,
+        )
+        if scheduled_post.publishing_status not in {"failed", "uncertain"}:
+            raise PublishingStateError(
+                "Only failed or uncertain posts can be retried."
+            )
+        draft = scheduled_post.draft
+        if draft is None or not is_approval_valid(draft):
+            raise PublishingApprovalError(
+                "Draft approval is missing or no longer matches its content."
+            )
+        current_hash = ensure_content_hash(draft)
+        if scheduled_post.content_hash and scheduled_post.content_hash != current_hash:
+            raise PublishingApprovalError(
+                "Draft content changed after it was scheduled."
+            )
+        if scheduled_at is not None:
+            if scheduled_at.tzinfo is None or scheduled_at.utcoffset() is None:
+                raise PublishingValidationError(
+                    "scheduled_at must be timezone-aware."
+                )
+            scheduled_post.scheduled_at = _as_utc(scheduled_at)
+        else:
+            scheduled_post.scheduled_at = _utcnow()
+        scheduled_post.publishing_status = "scheduled"
+        # attempt_number is unique per post, so keep counting and extend the
+        # budget instead of resetting attempt_count.
+        scheduled_post.max_attempts = (
+            (scheduled_post.attempt_count or 0) + settings.scheduler_max_attempts
+        )
+        scheduled_post.last_error = None
+        scheduled_post.completed_at = None
+        scheduled_post.lease_owner = None
+        scheduled_post.lease_expires_at = None
+        retain_current_image(self.db, draft)
+        self.db.commit()
+        self.db.refresh(scheduled_post)
+        return scheduled_post
 
     def cancel_scheduled_post(
         self,
